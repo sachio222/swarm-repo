@@ -50,5 +50,8 @@
   },
   "dependencies": {
     "typescript": ">=5.5.0 <7.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/smoke.test.mjs"
   }
 }
