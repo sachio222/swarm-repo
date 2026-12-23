@@ -1,0 +1,1578 @@
+#!/usr/bin/env node
+// Resident TypeScript + JavaScript/JSX (Vite & Next.js) AST indexer, virtual-filesystem RAM overlay checker,
+// and multi-session `tx_id` transaction store (`swarm-repo` v1.5).
+// Supports:
+//   - Standard `tsconfig.json` (including JSONC comments & `extends`)
+//   - Vite solution-style `tsconfig.json` (`"files": []`, `"references": [{ "path": "./tsconfig.app.json" }]`)
+//   - Zero-`tsconfig.json` Vite / React / Node `.js` & `.jsx` repositories (synthesized in-memory `allowJs` AST graph + link checker)
+//   - `vite.config.{ts,mts,js,mjs}` `resolve.alias` mappings
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { extractViteConfigPaths } from './adapters.mjs';
+import {
+  MAX_RPC_FRAME_BYTES,
+  SWARM_ERROR_CODES,
+  isDeleteTombstone,
+  normalizeAndValidateOverlay,
+  withFileLock,
+} from './contracts.mjs';
+import { getRepoRuntimeDir, recordRepoEvent, writeJsonAtomic } from './observability.mjs';
+
+const SELF_PATH = fileURLToPath(import.meta.url);
+const SELF_DIR = path.dirname(SELF_PATH);
+const SELF_HASH = crypto.createHash('sha1').update(fs.readFileSync(SELF_PATH)).digest('hex').slice(0, 8);
+const IDLE_MS = 180_000;
+const CODE_EXT_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
+const JS_ONLY_EXT_RE = /\.(js|jsx|mjs|cjs)$/i;
+const NON_CODE_ASSET_RE = /\.(css|scss|sass|less|json|svg|png|jpe?g|webp|gif|avif|ico|woff2?|ttf|eot|wasm|mp3|mp4|webm|wav)(\?.*)?$/i;
+
+const WALK_SKIP_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  'out',
+  'public',
+  '.next',
+  '.nuxt',
+  '.svelte-kit',
+  '.astro',
+  '.turbo',
+  '.vercel',
+  '.cache',
+  '.parcel-cache',
+  'coverage',
+  'playwright-report',
+  'test-results',
+  'shots',
+  '.staging',
+  '.swarm-repo',
+  'deprecated',
+]);
+
+const validatedTsLibCache = new Map();
+
+function isUsableJsTsCompilerLib(candPath) {
+  if (!candPath || !fs.existsSync(candPath)) return false;
+  let real;
+  try {
+    real = fs.realpathSync(candPath);
+  } catch {
+    return false;
+  }
+  if (validatedTsLibCache.has(real)) return validatedTsLibCache.get(real);
+  let ok = false;
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req(real);
+    ok = Boolean(mod && typeof mod.createProgram === 'function' && mod.sys && typeof mod.sys.readFile === 'function');
+  } catch {
+    ok = false;
+  }
+  validatedTsLibCache.set(real, ok);
+  return ok;
+}
+
+export function resolveTsLib(repoRoot) {
+  const searchBases = [
+    repoRoot,
+    path.resolve(repoRoot, '..'),
+    path.resolve(repoRoot, '../..'),
+    path.resolve(SELF_DIR, '..'),
+    path.resolve(SELF_DIR, '../../..'),
+    path.resolve(SELF_DIR, '../../../nano/selfhost'),
+  ];
+  const relLibs = [
+    'node_modules/typescript/lib/typescript.js',
+    'node_modules/@typescript/typescript6/lib/typescript.js',
+  ];
+  for (const base of searchBases) {
+    if (!base) continue;
+    for (const rel of relLibs) {
+      const c = path.join(base, rel);
+      if (isUsableJsTsCompilerLib(c)) return fs.realpathSync(c);
+    }
+  }
+  for (const anchor of [path.join(repoRoot, 'package.json'), import.meta.url]) {
+    for (const pkgName of ['typescript/lib/typescript.js', '@typescript/typescript6/lib/typescript.js', 'typescript']) {
+      try {
+        const req = createRequire(anchor);
+        const resolved = req.resolve(pkgName);
+        if (isUsableJsTsCompilerLib(resolved)) return fs.realpathSync(resolved);
+      } catch {}
+    }
+  }
+  throw new Error(
+    `JavaScript TypeScript Compiler API (typescript 5.5-6.x lib/typescript.js) not found. Run 'npm i -D typescript@^6.0.3' or reinstall 'swarm-repo'.`
+  );
+}
+
+export function isWindowsNamedPipe(sockPath) {
+  return typeof sockPath === 'string' && sockPath.startsWith('\\\\.\\pipe\\');
+}
+
+export function socketPathFor(realTsLib, platform = process.platform) {
+  if (process.env.SWARM_REPO_SOCKET_PATH) {
+    return process.env.SWARM_REPO_SOCKET_PATH;
+  }
+  const uid =
+    platform === 'win32'
+      ? process.env.USERNAME || process.env.USER || 'win'
+      : typeof process.getuid === 'function'
+        ? process.getuid()
+        : '0';
+  const hash = crypto
+    .createHash('sha1')
+    .update(`swarm-repo-tscd-v15:${SELF_HASH}:${realTsLib}:${uid}`)
+    .digest('hex')
+    .slice(0, 12);
+  if (platform === 'win32') {
+    return `\\\\.\\pipe\\swarm-repo-v15-${hash}`;
+  }
+  const tmpBase = fs.existsSync('/tmp') ? '/tmp' : os.tmpdir();
+  return path.join(tmpBase, `swarm-repo-v15-${hash}.sock`);
+}
+
+export function daemonMetaPathFor(sockPath, suffix = '.pid') {
+  if (isWindowsNamedPipe(sockPath)) {
+    const pipeName = sockPath.slice('\\\\.\\pipe\\'.length).replace(/[^A-Za-z0-9._-]/g, '_');
+    return path.join(os.tmpdir(), `${pipeName}${suffix}`);
+  }
+  return `${sockPath}${suffix}`;
+}
+
+function toPosix(p) {
+  return p.split(path.sep).join('/');
+}
+
+function fnv1aHex(text) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function walkSourceFilesForSynthesizedConfig(repoRoot) {
+  const out = [];
+  const hasSrcDir = fs.existsSync(path.join(repoRoot, 'src')) && fs.statSync(path.join(repoRoot, 'src')).isDirectory();
+  const hasViteCfg = ['vite.config.ts', 'vite.config.mts', 'vite.config.js', 'vite.config.mjs'].some((f) =>
+    fs.existsSync(path.join(repoRoot, f))
+  );
+
+  // In Vite SPAs with a `src/` folder, scope indexing to app & test roots
+  // so root maintenance/build scripts or static bundles outside the app graph do not pollute slices.
+  const preferredRoots = ['src', 'tests', '__tests__', 'shared', 'lib', 'api', 'components', 'pages', 'app', 'functions'];
+  const rootsToWalk =
+    hasViteCfg && hasSrcDir
+      ? preferredRoots.map((r) => path.join(repoRoot, r)).filter((p) => fs.existsSync(p))
+      : [repoRoot];
+
+  function walk(dir) {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (WALK_SKIP_DIRS.has(entry.name) || entry.name.startsWith('.')) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && CODE_EXT_RE.test(entry.name) && !entry.name.endsWith('.min.js')) {
+        out.push(path.resolve(full));
+      }
+    }
+  }
+
+  for (const r of rootsToWalk) {
+    if (fs.statSync(r).isDirectory()) walk(r);
+    else if (CODE_EXT_RE.test(r)) out.push(path.resolve(r));
+  }
+  return out;
+}
+
+export function createRepoDaemonEngine(realTsLib) {
+  const require = createRequire(import.meta.url);
+  const ts = require(realTsLib);
+  const defaultLibDir = path.resolve(path.dirname(realTsLib));
+  const immutableAstCache = new Map();
+  const repoDtsProgramCache = new Map();
+  const repoCheckProgramCache = new Map();
+  const repoFileDtsCache = new Map();
+  const repoTxStore = new Map();
+  const repoTxLoadedFromDisk = new Set();
+  const TX_TTL_MS = 24 * 60 * 60 * 1000; // 24h durable session retention
+
+  function txStoreDiskPath(repoRoot) {
+    return path.join(getRepoRuntimeDir(repoRoot), 'txstore.json');
+  }
+
+  function persistRepoTxs(repoRoot, txsMap) {
+    try {
+      const serial = {};
+      for (const [id, entry] of txsMap.entries()) {
+        const filesObj = {};
+        for (const [rel, meta] of entry.files.entries()) {
+          filesObj[rel] = meta;
+        }
+        serial[id] = {
+          version: entry.version || 1,
+          state: entry.state || 'OPEN',
+          createdAtMs: entry.createdAtMs || entry.updatedAtMs,
+          updatedAtMs: entry.updatedAtMs,
+          files: filesObj,
+        };
+      }
+      writeJsonAtomic(txStoreDiskPath(repoRoot), { version: 1, saved_at_ms: Date.now(), transactions: serial });
+    } catch {}
+  }
+
+  function getRepoTxs(repoRoot) {
+    let m = repoTxStore.get(repoRoot);
+    if (!m) {
+      m = new Map();
+      repoTxStore.set(repoRoot, m);
+    }
+    if (!repoTxLoadedFromDisk.has(repoRoot)) {
+      repoTxLoadedFromDisk.add(repoRoot);
+      const diskP = txStoreDiskPath(repoRoot);
+      if (fs.existsSync(diskP)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(diskP, 'utf8'));
+          const now = Date.now();
+          for (const [id, item] of Object.entries(parsed?.transactions || {})) {
+            if (!item || (item.updatedAtMs && now - item.updatedAtMs > TX_TTL_MS)) continue;
+            const fmap = new Map();
+            for (const [rel, meta] of Object.entries(item.files || {})) {
+              fmap.set(rel, meta);
+            }
+            m.set(id, {
+              version: Number(item.version || 1),
+              state: String(item.state || 'OPEN'),
+              createdAtMs: Number(item.createdAtMs || now),
+              updatedAtMs: Number(item.updatedAtMs || now),
+              files: fmap,
+            });
+          }
+        } catch {}
+      }
+    }
+    return m;
+  }
+
+  function parseRepoConfig(repoRoot, extraOverlayAbsPaths = [], deletedAbsSet = null) {
+    const tsCfgPath = path.join(repoRoot, 'tsconfig.json');
+    const jsCfgPath = path.join(repoRoot, 'jsconfig.json');
+    const viteAliases = extractViteConfigPaths(repoRoot).paths;
+
+    if (fs.existsSync(tsCfgPath) || fs.existsSync(jsCfgPath)) {
+      const activeCfgPath = fs.existsSync(tsCfgPath) ? tsCfgPath : jsCfgPath;
+      const isJsConfig = activeCfgPath === jsCfgPath;
+      const readRes = ts.readConfigFile(activeCfgPath, ts.sys.readFile);
+      if (readRes.error) {
+        throw new Error(ts.flattenDiagnosticMessageText(readRes.error.messageText, ' '));
+      }
+      const parsed = ts.parseJsonConfigFileContent(readRes.config, ts.sys, repoRoot, undefined, activeCfgPath);
+      let mergedOptions = { ...parsed.options };
+      const fileSet = new Set(parsed.fileNames.map((f) => path.resolve(f)));
+      const configErrors = [...(parsed.errors || [])];
+
+      // Support Vite solution-style root `tsconfig.json` (`"files": [], "references": [{ "path": "./tsconfig.app.json" }]`)
+      if (fileSet.size === 0 && Array.isArray(readRes.config?.references) && readRes.config.references.length > 0) {
+        for (const ref of readRes.config.references) {
+          if (!ref?.path) continue;
+          let refCfg = path.resolve(repoRoot, ref.path);
+          if (fs.existsSync(refCfg) && fs.statSync(refCfg).isDirectory()) {
+            refCfg = path.join(refCfg, 'tsconfig.json');
+          }
+          if (!fs.existsSync(refCfg)) continue;
+          const refRead = ts.readConfigFile(refCfg, ts.sys.readFile);
+          if (refRead.error) continue;
+          const refParsed = ts.parseJsonConfigFileContent(
+            refRead.config,
+            ts.sys,
+            path.dirname(refCfg),
+            undefined,
+            refCfg
+          );
+          for (const rf of refParsed.fileNames) fileSet.add(path.resolve(rf));
+          // Adopt app config compilerOptions (e.g. `tsconfig.app.json` JSX & paths) as primary
+          if (ref.path.includes('app') || Object.keys(mergedOptions.paths || {}).length === 0) {
+            mergedOptions = { ...mergedOptions, ...refParsed.options };
+          }
+        }
+      }
+
+      if (Object.keys(viteAliases).length > 0) {
+        mergedOptions.baseUrl = mergedOptions.baseUrl || repoRoot;
+        mergedOptions.paths = { ...viteAliases, ...(mergedOptions.paths || {}) };
+      }
+      if (isJsConfig) {
+        mergedOptions.allowJs = true;
+      }
+
+      for (const ovAbs of extraOverlayAbsPaths) {
+        if (CODE_EXT_RE.test(ovAbs)) {
+          fileSet.add(ovAbs);
+          if (JS_ONLY_EXT_RE.test(ovAbs)) mergedOptions.allowJs = true;
+        }
+      }
+      if (deletedAbsSet) {
+        for (const delAbs of deletedAbsSet) fileSet.delete(delAbs);
+      }
+
+      return {
+        options: mergedOptions,
+        fileNames: Array.from(fileSet),
+        configErrors,
+        synthesizedJsMode: isJsConfig && !mergedOptions.checkJs,
+      };
+    }
+
+    // Zero-tsconfig Vite / React / Node JS+JSX mode: synthesize an in-memory `allowJs` compiler configuration
+    const discovered = walkSourceFilesForSynthesizedConfig(repoRoot);
+    const fileSet = new Set(discovered);
+    for (const ovAbs of extraOverlayAbsPaths) {
+      if (CODE_EXT_RE.test(ovAbs)) fileSet.add(ovAbs);
+    }
+    if (deletedAbsSet) {
+      for (const delAbs of deletedAbsSet) fileSet.delete(delAbs);
+    }
+    const synthOptions = {
+      target: ts.ScriptTarget.ES2023,
+      module: ts.ModuleKind.ESNext,
+      moduleResolution: ts.ModuleResolutionKind.Bundler,
+      allowJs: true,
+      checkJs: false,
+      jsx: ts.JsxEmit.ReactJSX,
+      noEmit: true,
+      skipLibCheck: true,
+      baseUrl: repoRoot,
+      paths: Object.keys(viteAliases).length > 0 ? viteAliases : undefined,
+    };
+
+    return {
+      options: synthOptions,
+      fileNames: Array.from(fileSet),
+      configErrors: [],
+      synthesizedJsMode: true,
+    };
+  }
+
+  function makeHost(repoRoot, options, overlayMap, prevProgram, deletedAbsSet = null) {
+    const baseHost = ts.createCompilerHost(options);
+    const origGetSf = baseHost.getSourceFile.bind(baseHost);
+    const origFileExists = baseHost.fileExists.bind(baseHost);
+    const origReadFile = baseHost.readFile.bind(baseHost);
+    const origDirExists = baseHost.directoryExists ? baseHost.directoryExists.bind(baseHost) : null;
+    const origGetDirs = baseHost.getDirectories ? baseHost.getDirectories.bind(baseHost) : null;
+    const origRealpath = baseHost.realpath ? baseHost.realpath.bind(baseHost) : null;
+
+    const overlayDirs = new Set();
+    if (overlayMap && overlayMap.size > 0) {
+      for (const absFile of overlayMap.keys()) {
+        let cur = path.dirname(absFile);
+        while (cur && cur.length >= repoRoot.length && !overlayDirs.has(cur)) {
+          overlayDirs.add(cur);
+          const parent = path.dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+        }
+      }
+    }
+
+    baseHost.fileExists = (fileName) => {
+      const resolved = path.resolve(repoRoot, fileName);
+      if (deletedAbsSet && deletedAbsSet.has(resolved)) return false;
+      if (overlayMap && overlayMap.has(resolved)) return true;
+      return origFileExists(fileName);
+    };
+
+    baseHost.readFile = (fileName) => {
+      const resolved = path.resolve(repoRoot, fileName);
+      if (deletedAbsSet && deletedAbsSet.has(resolved)) return undefined;
+      if (overlayMap && overlayMap.has(resolved)) return overlayMap.get(resolved);
+      return origReadFile(fileName);
+    };
+
+    baseHost.directoryExists = (dirName) => {
+      const resolved = path.resolve(repoRoot, dirName);
+      if (overlayDirs.has(resolved)) return true;
+      return origDirExists ? origDirExists(dirName) : ts.sys.directoryExists(dirName);
+    };
+
+    if (origGetDirs) {
+      baseHost.getDirectories = (dirName) => {
+        const resolved = path.resolve(repoRoot, dirName);
+        const diskDirs = origDirExists && origDirExists(dirName) ? origGetDirs(dirName) : [];
+        if (!overlayDirs.has(resolved)) return diskDirs;
+        const merged = new Set(diskDirs);
+        for (const vd of overlayDirs) {
+          if (vd !== resolved && path.dirname(vd) === resolved) {
+            merged.add(path.basename(vd));
+          }
+        }
+        return Array.from(merged);
+      };
+    }
+
+    if (origRealpath) {
+      baseHost.realpath = (p) => {
+        const resolved = path.resolve(repoRoot, p);
+        if ((overlayMap && overlayMap.has(resolved)) || overlayDirs.has(resolved)) {
+          if (!fs.existsSync(resolved)) return resolved;
+        }
+        return origRealpath(p);
+      };
+    }
+
+    baseHost.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {
+      const resolved = path.resolve(repoRoot, fileName);
+      if (deletedAbsSet && deletedAbsSet.has(resolved)) return undefined;
+      if (overlayMap && overlayMap.has(resolved)) {
+        const text = overlayMap.get(resolved);
+        if (prevProgram && !shouldCreateNewSourceFile) {
+          const prevSf = prevProgram.getSourceFile(fileName) || prevProgram.getSourceFile(resolved);
+          if (prevSf && prevSf.text === text) return prevSf;
+        }
+        return ts.createSourceFile(fileName, text, languageVersionOrOptions);
+      }
+      const isImmutable =
+        resolved.startsWith(defaultLibDir + path.sep) ||
+        resolved.includes(`${path.sep}node_modules${path.sep}`);
+      if (isImmutable && !shouldCreateNewSourceFile) {
+        const hit = immutableAstCache.get(resolved);
+        if (hit) return hit;
+        const sf = origGetSf(fileName, languageVersionOrOptions, onError, false);
+        if (sf) immutableAstCache.set(resolved, sf);
+        return sf;
+      }
+      let text;
+      try {
+        text = fs.readFileSync(resolved, 'utf8');
+      } catch {
+        return undefined;
+      }
+      if (prevProgram && !shouldCreateNewSourceFile) {
+        const prevSf = prevProgram.getSourceFile(fileName) || prevProgram.getSourceFile(resolved);
+        if (prevSf && prevSf.text === text) return prevSf;
+      }
+      return ts.createSourceFile(fileName, text, languageVersionOrOptions);
+    };
+
+    return baseHost;
+  }
+
+  function collectBindingIdentifiers(nameNode, out) {
+    if (!nameNode) return;
+    if (ts.isIdentifier(nameNode)) {
+      out.push(nameNode.text);
+    } else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+      for (const el of nameNode.elements) {
+        if (ts.isBindingElement(el)) collectBindingIdentifiers(el.name, out);
+      }
+    }
+  }
+
+  /**
+   * Compact AST export signature extractor for both `.ts`/`.tsx` fallback and `.js`/`.jsx` Vite modules.
+   * Never dumps multi-hundred-line array literals or React JSX component bodies into `.d.ts` prompt slices!
+   */
+  function extractExportHeaderFallback(sf) {
+    const lines = [];
+    for (const stmt of sf.statements) {
+      if (ts.isExportAssignment(stmt)) {
+        const exprTxt = sf.text.slice(stmt.expression.getStart(sf), stmt.expression.getEnd()).trim();
+        if (/^[A-Za-z_$][\w$]*$/.test(exprTxt)) {
+          lines.push(`export default ${exprTxt};`);
+        } else {
+          lines.push('export default function defaultExport(...args: any[]): any;');
+        }
+        continue;
+      }
+
+      if (ts.isExportDeclaration(stmt)) {
+        const oneLine = sf.text.slice(stmt.getStart(sf), stmt.getEnd()).replace(/\s+/g, ' ').trim();
+        lines.push(oneLine);
+        continue;
+      }
+
+      const mods = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) : undefined;
+      const isExp = mods && mods.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+      if (!isExp) continue;
+      const isDefault = mods && mods.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
+
+      if (ts.isFunctionDeclaration(stmt)) {
+        const endPos = stmt.body ? stmt.body.getStart(sf) : stmt.getEnd();
+        const head = sf.text.slice(stmt.getStart(sf), endPos).replace(/\s+/g, ' ').trim();
+        lines.push(
+          (isDefault ? head.replace(/^export\s+default\s+/, 'export default ') : head.replace(/^export\s+/, 'export declare ')) + ';'
+        );
+      } else if (ts.isClassDeclaration(stmt)) {
+        const cname = stmt.name ? stmt.name.text : 'DefaultClass';
+        const methods = [];
+        for (const mem of stmt.members || []) {
+          if ((ts.isMethodDeclaration(mem) || ts.isPropertyDeclaration(mem)) && mem.name) {
+            const mName = sf.text.slice(mem.name.getStart(sf), mem.name.getEnd()).trim();
+            if (!mName.startsWith('#') && !mName.startsWith('_')) methods.push(mName);
+          }
+        }
+        const summary = methods.slice(0, 8).join('; ');
+        lines.push(
+          `export ${isDefault ? 'default ' : 'declare '}class ${cname} {${summary ? ' ' + summary + ';' : ''} }`
+        );
+      } else if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (ts.isIdentifier(decl.name)) {
+            const vname = decl.name.text;
+            if (decl.type) {
+              const tTxt = sf.text.slice(decl.type.getStart(sf), decl.type.getEnd()).replace(/\s+/g, ' ').trim();
+              lines.push(`export declare const ${vname}: ${tTxt};`);
+            } else if (
+              decl.initializer &&
+              (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))
+            ) {
+              const fn = decl.initializer;
+              const params = (fn.parameters || [])
+                .map((p, idx) => {
+                  if (ts.isIdentifier(p.name)) return p.questionToken ? `${p.name.text}?: any` : `${p.name.text}: any`;
+                  return `arg${idx}: any`;
+                })
+                .join(', ');
+              lines.push(`export declare const ${vname}: (${params}) => any;`);
+            } else {
+              lines.push(`export declare const ${vname}: any;`);
+            }
+          } else {
+            const bound = [];
+            collectBindingIdentifiers(decl.name, bound);
+            for (const b of bound) lines.push(`export declare const ${b}: any;`);
+          }
+        }
+      } else if (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt) || ts.isEnumDeclaration(stmt)) {
+        const raw = sf.text.slice(stmt.getStart(sf), stmt.getEnd()).trim();
+        const rawLines = raw.split('\n');
+        lines.push(rawLines.length <= 25 ? raw : rawLines.slice(0, 24).join('\n') + '\n  // ...\n}');
+      }
+    }
+    return lines.join('\n');
+  }
+
+  /**
+   * Collects the exact set of exported symbol names for an AST SourceFile so `checkOverlay` & `discoverBlastRadius`
+   * detect broken named/default imports across untyped `.js` & `.jsx` Vite files in ~5 ms of RAM!
+   */
+  function collectExportedSymbols(sf) {
+    const names = new Set();
+    let hasWildcard = false;
+    const isCommonJs = /\bmodule\.exports\b|\bexports\.[A-Za-z_$]/.test(sf.text);
+
+    for (const stmt of sf.statements) {
+      if (ts.isExportAssignment(stmt)) {
+        names.add('default');
+        continue;
+      }
+      if (ts.isExportDeclaration(stmt)) {
+        if (!stmt.exportClause) {
+          hasWildcard = true;
+        } else if (ts.isNamespaceExport(stmt.exportClause)) {
+          names.add(stmt.exportClause.name.text);
+        } else if (ts.isNamedExports(stmt.exportClause)) {
+          for (const el of stmt.exportClause.elements) {
+            names.add(el.name.text);
+          }
+        }
+        continue;
+      }
+      const mods = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) : undefined;
+      const isExp = mods && mods.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+      if (!isExp) continue;
+      const isDefault = mods && mods.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword);
+      if (isDefault) names.add('default');
+
+      if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt) || ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt) || ts.isEnumDeclaration(stmt)) && stmt.name) {
+        names.add(stmt.name.text);
+      } else if (ts.isVariableStatement(stmt)) {
+        for (const decl of stmt.declarationList.declarations) {
+          const bound = [];
+          collectBindingIdentifiers(decl.name, bound);
+          for (const b of bound) names.add(b);
+        }
+      }
+    }
+    return { names, hasWildcard, isCommonJs };
+  }
+
+  function resolveLocalModuleInRepo(spec, containingAbs, repoRoot, options, host) {
+    const cleanSpec = spec.replace(/\?.*$/, '');
+    try {
+      const modRes = ts.resolveModuleName(cleanSpec, containingAbs, options, host);
+      const rfn = modRes?.resolvedModule?.resolvedFileName;
+      if (rfn) {
+        const rAbs = path.resolve(rfn);
+        if (
+          rAbs.startsWith(repoRoot + path.sep) &&
+          !rAbs.includes(`${path.sep}node_modules${path.sep}`) &&
+          host.fileExists(rAbs)
+        ) {
+          return rAbs;
+        }
+      }
+    } catch {}
+
+    let candBase = null;
+    if (cleanSpec.startsWith('.')) {
+      candBase = path.resolve(path.dirname(containingAbs), cleanSpec);
+    } else if (options.paths) {
+      const baseAbs = options.baseUrl ? path.resolve(repoRoot, options.baseUrl) : repoRoot;
+      for (const [pat, targets] of Object.entries(options.paths)) {
+        if (!Array.isArray(targets) || targets.length === 0) continue;
+        const star = pat.indexOf('*');
+        if (star >= 0 && cleanSpec.startsWith(pat.slice(0, star)) && cleanSpec.endsWith(pat.slice(star + 1))) {
+          const mid = cleanSpec.slice(pat.slice(0, star).length, cleanSpec.length - pat.slice(star + 1).length);
+          candBase = path.resolve(baseAbs, targets[0].replace('*', mid));
+          break;
+        } else if (star < 0 && cleanSpec === pat) {
+          candBase = path.resolve(baseAbs, targets[0]);
+          break;
+        }
+      }
+    }
+
+    if (candBase) {
+      const bases = [candBase];
+      const stemMatch = candBase.match(/^(.*)\.(js|jsx|mjs|cjs)$/i);
+      if (stemMatch) bases.push(stemMatch[1]);
+      const exts = ['', '.ts', '.tsx', '.mts', '.cts', '.jsx', '.js', '.mjs', '.cjs', '.d.ts', '/index.ts', '/index.tsx', '/index.jsx', '/index.js', '/index.mjs'];
+      for (const b of bases) {
+        for (const ext of exts) {
+          const p = b + ext;
+          if (host.fileExists(p)) {
+            try {
+              if (!fs.existsSync(p) || fs.statSync(p).isFile()) return p;
+            } catch {
+              return p;
+            }
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function indexRepo(repoArg) {
+    const t0 = performance.now();
+    const repoRoot = path.resolve(repoArg);
+    const { options, fileNames, synthesizedJsMode } = parseRepoConfig(repoRoot);
+    const dtsOpts = synthesizedJsMode
+      ? { ...options, noEmit: true }
+      : {
+          ...options,
+          noEmit: false,
+          declaration: true,
+          emitDeclarationOnly: true,
+        };
+    const prevProgram = repoDtsProgramCache.get(repoRoot);
+    const host = makeHost(repoRoot, dtsOpts, null, prevProgram);
+    const program = ts.createProgram(fileNames, dtsOpts, host, prevProgram);
+    repoDtsProgramCache.set(repoRoot, program);
+
+    let perRepoCache = repoFileDtsCache.get(repoRoot);
+    if (!perRepoCache) {
+      perRepoCache = new Map();
+      repoFileDtsCache.set(repoRoot, perRepoCache);
+    }
+
+    const files = {};
+    for (const sf of program.getSourceFiles()) {
+      const abs = path.resolve(sf.fileName);
+      if (!abs.startsWith(repoRoot + path.sep)) continue;
+      if (abs.includes(`${path.sep}node_modules${path.sep}`) || abs.includes(`${path.sep}dist${path.sep}`)) continue;
+      const rel = toPosix(path.relative(repoRoot, abs));
+
+      const cached = perRepoCache.get(abs);
+      if (cached && cached.text === sf.text) {
+        files[rel] = {
+          path: rel,
+          lines: cached.lines,
+          local_imports: [...cached.local_imports],
+          runtime_imports: [...(cached.runtime_imports || cached.local_imports)],
+          external_imports: [...cached.external_imports],
+          importers: [],
+          exports_dts: cached.exports_dts,
+        };
+        continue;
+      }
+
+      const localImports = [];
+      const runtimeImports = [];
+      const externalImports = [];
+
+      const recordSpec = (spec, isTypeOnly = false) => {
+        if (!spec || NON_CODE_ASSET_RE.test(spec)) return;
+        const rAbs = resolveLocalModuleInRepo(spec, abs, repoRoot, options, host);
+        if (rAbs) {
+          const resolvedRel = toPosix(path.relative(repoRoot, rAbs));
+          if (!localImports.includes(resolvedRel)) localImports.push(resolvedRel);
+          if (!isTypeOnly && !runtimeImports.includes(resolvedRel)) runtimeImports.push(resolvedRel);
+        } else if (!spec.startsWith('.') && !externalImports.includes(spec)) {
+          externalImports.push(spec);
+        }
+      };
+
+      for (const stmt of sf.statements) {
+        if (
+          (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)) &&
+          stmt.moduleSpecifier &&
+          ts.isStringLiteral(stmt.moduleSpecifier)
+        ) {
+          const isTypeOnly = Boolean(
+            (ts.isImportDeclaration(stmt) && stmt.importClause?.isTypeOnly) ||
+              (ts.isExportDeclaration(stmt) && stmt.isTypeOnly)
+          );
+          recordSpec(stmt.moduleSpecifier.text, isTypeOnly);
+        }
+      }
+      if (sf.text.includes('require(') || sf.text.includes('import(')) {
+        const dynRe = /\b(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+        let dm;
+        while ((dm = dynRe.exec(sf.text)) !== null) {
+          recordSpec(dm[1], false);
+        }
+      }
+
+      let dts = '';
+      if (sf.isDeclarationFile) {
+        dts = sf.text.trim();
+      } else if (synthesizedJsMode || (!options.checkJs && JS_ONLY_EXT_RE.test(abs))) {
+        // Fast AST export header extraction (~0.05 ms/file) — skips full typechecker init on untyped JS/JSX repos!
+        dts = extractExportHeaderFallback(sf);
+      } else {
+        program.emit(
+          sf,
+          (_outName, text) => {
+            dts = text.trim();
+          },
+          undefined,
+          true
+        );
+        if (!dts) dts = extractExportHeaderFallback(sf);
+      }
+
+      const sortedLocal = localImports.sort();
+      const sortedRuntime = runtimeImports.sort();
+      const sortedExt = externalImports.sort();
+      const lineCount = sf.text.split('\n').length;
+      perRepoCache.set(abs, {
+        text: sf.text,
+        lines: lineCount,
+        local_imports: sortedLocal,
+        runtime_imports: sortedRuntime,
+        external_imports: sortedExt,
+        exports_dts: dts,
+      });
+
+      files[rel] = {
+        path: rel,
+        lines: lineCount,
+        local_imports: [...sortedLocal],
+        runtime_imports: [...sortedRuntime],
+        external_imports: [...sortedExt],
+        importers: [],
+        exports_dts: dts,
+      };
+    }
+
+    for (const [caller, info] of Object.entries(files)) {
+      for (const dep of info.local_imports) {
+        if (files[dep]) files[dep].importers.push(caller);
+      }
+    }
+    for (const info of Object.values(files)) {
+      info.importers.sort();
+    }
+
+    return {
+      ok: true,
+      repo: repoRoot,
+      synthesized_js_mode: synthesizedJsMode,
+      elapsed_ms: Math.round((performance.now() - t0) * 10) / 10,
+      file_count: Object.keys(files).length,
+      files,
+    };
+  }
+
+const NODE_TEST_AMBIENT_DTS = `
+declare module 'node:test' {
+  export interface TestContext {
+    readonly name: string;
+    test: typeof test;
+    skip(message?: string): void;
+    todo(message?: string): void;
+  }
+  export interface TestOptions {
+    concurrency?: number | boolean;
+    only?: boolean;
+    skip?: boolean | string;
+    todo?: boolean | string;
+    timeout?: number;
+  }
+  export type TestFn = (t: TestContext, done?: (err?: unknown) => void) => void | Promise<void>;
+  export function test(name?: string, fn?: TestFn): Promise<void>;
+  export function test(name: string, options: TestOptions, fn?: TestFn): Promise<void>;
+  export function describe(name?: string, fn?: TestFn): Promise<void>;
+  export function describe(name: string, options: TestOptions, fn?: TestFn): Promise<void>;
+  export function it(name?: string, fn?: TestFn): Promise<void>;
+  export function it(name: string, options: TestOptions, fn?: TestFn): Promise<void>;
+  export function before(fn?: () => void | Promise<void>): void;
+  export function after(fn?: () => void | Promise<void>): void;
+  export function beforeEach(fn?: () => void | Promise<void>): void;
+  export function afterEach(fn?: () => void | Promise<void>): void;
+  export default test;
+}
+declare module 'node:assert/strict' {
+  function assert(value: unknown, message?: string | Error): asserts value;
+  namespace assert {
+    function ok(value: unknown, message?: string | Error): asserts value;
+    function equal<T>(actual: unknown, expected: T, message?: string | Error): asserts actual is T;
+    function notEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+    function strictEqual<T>(actual: unknown, expected: T, message?: string | Error): asserts actual is T;
+    function notStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+    function deepEqual<T>(actual: unknown, expected: T, message?: string | Error): asserts actual is T;
+    function deepStrictEqual<T>(actual: unknown, expected: T, message?: string | Error): asserts actual is T;
+    function notDeepEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+    function notDeepStrictEqual(actual: unknown, expected: unknown, message?: string | Error): void;
+    function match(string: string, regexp: RegExp, message?: string | Error): void;
+    function doesNotMatch(string: string, regexp: RegExp, message?: string | Error): void;
+    function throws(block: () => unknown, error?: RegExp | Function | Object | Error, message?: string | Error): void;
+    function doesNotThrow(block: () => unknown, message?: string | Error): void;
+    function rejects(block: (() => Promise<unknown>) | Promise<unknown>, error?: RegExp | Function | Object | Error, message?: string | Error): Promise<void>;
+    function doesNotReject(block: (() => Promise<unknown>) | Promise<unknown>, message?: string | Error): Promise<void>;
+    function fail(message?: string | Error): never;
+  }
+  export = assert;
+}
+declare module 'node:assert' {
+  import strict = require('node:assert/strict');
+  export = strict;
+}
+`.trimStart();
+
+function hasTypesNode(repoRoot) {
+  let cur = repoRoot;
+  for (let i = 0; i < 6; i++) {
+    if (fs.existsSync(path.join(cur, 'node_modules', '@types', 'node', 'package.json'))) return true;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return false;
+}
+
+  function checkOverlay(repoArg, overlayObj) {
+    const t0 = performance.now();
+    const repoRoot = path.resolve(repoArg);
+    const realRepo = fs.existsSync(repoRoot) ? fs.realpathSync(repoRoot) : repoRoot;
+    const val = normalizeAndValidateOverlay(realRepo, overlayObj);
+    if (!val.ok) {
+      return {
+        ...val,
+        elapsed_ms: Math.round((performance.now() - t0) * 10) / 10,
+        overlay_errors: [],
+        downstream_errors: [],
+      };
+    }
+
+    const overlayMap = new Map();
+    const overlayAbsSet = new Set();
+    const deletedAbsSet = new Set();
+    for (const [rel, content] of Object.entries(val.normalized)) {
+      const abs = path.resolve(realRepo, rel);
+      if (content === null) {
+        deletedAbsSet.add(abs);
+      } else {
+        overlayMap.set(abs, String(content));
+        overlayAbsSet.add(abs);
+      }
+    }
+
+    const { options, fileNames, configErrors, synthesizedJsMode } = parseRepoConfig(
+      realRepo,
+      Array.from(overlayAbsSet),
+      deletedAbsSet
+    );
+    const checkOpts = { ...options, noEmit: true };
+    const effectiveFileNames = [...fileNames];
+    if (!synthesizedJsMode && !hasTypesNode(realRepo)) {
+      const ambientAbs = path.join(realRepo, '__swarm_node_test_ambient__.d.ts');
+      overlayMap.set(ambientAbs, NODE_TEST_AMBIENT_DTS);
+      effectiveFileNames.push(ambientAbs);
+    }
+    const prevProgram = repoCheckProgramCache.get(realRepo);
+    const host = makeHost(realRepo, checkOpts, overlayMap, prevProgram, deletedAbsSet);
+    const program = ts.createProgram(effectiveFileNames, checkOpts, host, prevProgram);
+    if (overlayAbsSet.size === 0 && deletedAbsSet.size === 0) {
+      repoCheckProgramCache.set(realRepo, program);
+    }
+
+    const overlayErrors = [];
+    const downstreamErrors = [];
+    const pushDiag = (absFile, line, msg) => {
+      const rel = toPosix(path.relative(realRepo, absFile));
+      const item = { file: rel, line, msg };
+      if (overlayAbsSet.has(absFile)) overlayErrors.push(item);
+      else downstreamErrors.push(item);
+    };
+
+    if (!synthesizedJsMode) {
+      // Full TypeScript semantic + syntactic diagnostics
+      const allDiags = [...configErrors, ...ts.getPreEmitDiagnostics(program)];
+      for (const d of allDiags) {
+        if (d.category !== ts.DiagnosticCategory.Error) continue;
+        const msg = `TS${d.code}: ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`;
+        if (d.file) {
+          const df = path.resolve(d.file.fileName);
+          const line = d.file.getLineAndCharacterOfPosition(d.start || 0).line + 1;
+          pushDiag(df, line, msg);
+        } else {
+          overlayErrors.push({ file: '<global>', line: 1, msg });
+        }
+      }
+    } else {
+      // Zero-tsconfig Vite / JS+JSX mode:
+      // 1. Run 100% of AST + JSX syntax diagnostics across all `.js`, `.jsx`, `.mjs`, `.ts`, `.tsx` files
+      // 2. Run in-memory module resolution & named-export linkage verification across all repo files!
+      const exportSymbolCache = new Map();
+      const getExportsForAbs = (targetAbs) => {
+        if (exportSymbolCache.has(targetAbs)) return exportSymbolCache.get(targetAbs);
+        const targetSf = program.getSourceFile(targetAbs);
+        const res = targetSf ? collectExportedSymbols(targetSf) : null;
+        exportSymbolCache.set(targetAbs, res);
+        return res;
+      };
+
+      const aliasRules = Object.keys(checkOpts.paths || {});
+      const isAliasedSpec = (spec) =>
+        aliasRules.some((pat) => {
+          const star = pat.indexOf('*');
+          return star >= 0 ? spec.startsWith(pat.slice(0, star)) : spec === pat;
+        });
+
+      for (const sf of program.getSourceFiles()) {
+        const abs = path.resolve(sf.fileName);
+        if (!abs.startsWith(realRepo + path.sep)) continue;
+        if (abs.includes(`${path.sep}node_modules${path.sep}`)) continue;
+
+        for (const d of program.getSyntacticDiagnostics(sf)) {
+          if (d.category !== ts.DiagnosticCategory.Error) continue;
+          const line = sf.getLineAndCharacterOfPosition(d.start || 0).line + 1;
+          pushDiag(abs, line, `TS${d.code}: ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`);
+        }
+
+        for (const stmt of sf.statements) {
+          if (
+            (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)) &&
+            stmt.moduleSpecifier &&
+            ts.isStringLiteral(stmt.moduleSpecifier)
+          ) {
+            const spec = stmt.moduleSpecifier.text;
+            if (!spec.startsWith('.') && !isAliasedSpec(spec)) continue;
+            if (NON_CODE_ASSET_RE.test(spec)) {
+              const cleanAsset = spec.replace(/\?.*$/, '');
+              if (cleanAsset.startsWith('.')) {
+                const assetAbs = path.resolve(path.dirname(abs), cleanAsset);
+                if (!host.fileExists(assetAbs)) {
+                  const line = sf.getLineAndCharacterOfPosition(stmt.moduleSpecifier.getStart(sf)).line + 1;
+                  pushDiag(abs, line, `TS2307: Cannot find asset/style module '${spec}'.`);
+                }
+              }
+              continue;
+            }
+
+            const targetAbs = resolveLocalModuleInRepo(spec, abs, realRepo, checkOpts, host);
+            if (!targetAbs) {
+              const line = sf.getLineAndCharacterOfPosition(stmt.moduleSpecifier.getStart(sf)).line + 1;
+              pushDiag(abs, line, `TS2307: Cannot find module '${spec}'.`);
+              continue;
+            }
+
+            // Verify imported named/default bindings exist on target module (enables `discoverBlastRadius` on `.js`/`.jsx`!)
+            const expInfo = getExportsForAbs(targetAbs);
+            if (!expInfo || expInfo.isCommonJs || expInfo.hasWildcard) continue;
+
+            if (ts.isImportDeclaration(stmt) && stmt.importClause && !stmt.importClause.isTypeOnly) {
+              const clause = stmt.importClause;
+              if (clause.name && !expInfo.names.has('default')) {
+                const line = sf.getLineAndCharacterOfPosition(clause.name.getStart(sf)).line + 1;
+                pushDiag(
+                  abs,
+                  line,
+                  `TS2613: Module '${spec}' has no default export (imported '${clause.name.text}').`
+                );
+              }
+              if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+                for (const el of clause.namedBindings.elements) {
+                  if (el.isTypeOnly) continue;
+                  const importedSym = (el.propertyName || el.name).text;
+                  if (!expInfo.names.has(importedSym)) {
+                    const line = sf.getLineAndCharacterOfPosition(el.getStart(sf)).line + 1;
+                    pushDiag(
+                      abs,
+                      line,
+                      `TS2305: Module '${spec}' has no exported member '${importedSym}'.`
+                    );
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if (sf.text.includes('require(')) {
+          const reqRe = /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+          let rm;
+          while ((rm = reqRe.exec(sf.text)) !== null) {
+            const spec = rm[1];
+            if (!spec.startsWith('.') && !isAliasedSpec(spec)) continue;
+            if (NON_CODE_ASSET_RE.test(spec)) continue;
+            const line = sf.getLineAndCharacterOfPosition(rm.index).line + 1;
+            const targetAbs = resolveLocalModuleInRepo(spec, abs, realRepo, checkOpts, host);
+            if (!targetAbs) {
+              pushDiag(abs, line, `TS2307: Cannot find module '${spec}'.`);
+              continue;
+            }
+            const expInfo = getExportsForAbs(targetAbs);
+            if (expInfo && !expInfo.isCommonJs && !expInfo.hasWildcard && !expInfo.names.has('default')) {
+              pushDiag(
+                abs,
+                line,
+                `TS2613: Module '${spec}' has no CommonJS or default export for require('${spec}').`
+              );
+            }
+          }
+        }
+      }
+    }
+
+    const ok = overlayErrors.length === 0 && downstreamErrors.length === 0;
+    return {
+      ok,
+      error_code: ok ? null : SWARM_ERROR_CODES.TYPECHECK_FAILED,
+      synthesized_js_mode: synthesizedJsMode,
+      elapsed_ms: Math.round((performance.now() - t0) * 10) / 10,
+      overlay_errors: overlayErrors,
+      downstream_errors: downstreamErrors,
+    };
+  }
+
+  function computeStaleDiskConflicts(repoRoot, entry) {
+    const stale = [];
+    if (!entry) return stale;
+    for (const [rel, meta] of entry.files.entries()) {
+      const abs = path.resolve(repoRoot, rel);
+      const curHash = fs.existsSync(abs) && fs.statSync(abs).isFile() ? fnv1aHex(fs.readFileSync(abs, 'utf8')) : null;
+      if (curHash !== meta.baseHash) {
+        stale.push({ file: rel, expected_base: meta.baseHash, actual_disk: curHash });
+      }
+    }
+    return stale;
+  }
+
+  function txPut(repoArg, txId, overlayObj, check = true, { expectedVersion = null } = {}) {
+    const t0 = performance.now();
+    const rawRepo = path.resolve(repoArg);
+    const repoRoot = fs.existsSync(rawRepo) ? fs.realpathSync(rawRepo) : rawRepo;
+    const val = normalizeAndValidateOverlay(repoRoot, overlayObj);
+    if (!val.ok) {
+      return { ...val, tx_id: txId, elapsed_ms: Math.round((performance.now() - t0) * 10) / 10 };
+    }
+
+    const txs = getRepoTxs(repoRoot);
+    let entry = txs.get(txId);
+    const curVer = entry ? entry.version : 0;
+
+    if (expectedVersion !== null && expectedVersion !== undefined && curVer !== Number(expectedVersion)) {
+      recordRepoEvent(repoRoot, 'tx.cas_rejected', {
+        ok: false,
+        error_code: SWARM_ERROR_CODES.TX_CAS_MISMATCH,
+        tx_id: txId,
+        expected_version: Number(expectedVersion),
+        actual_version: curVer,
+      });
+      return {
+        ok: false,
+        error_code: SWARM_ERROR_CODES.TX_CAS_MISMATCH,
+        stage: 'tx_cas',
+        tx_id: txId,
+        expected_version: Number(expectedVersion),
+        actual_version: curVer,
+        error: `Compare-and-swap conflict on tx '${txId}': expected version ${expectedVersion}, actual version is ${curVer}. Re-read tx state before retrying.`,
+        elapsed_ms: Math.round((performance.now() - t0) * 10) / 10,
+      };
+    }
+
+    if (!entry) {
+      entry = { version: 0, state: 'OPEN', createdAtMs: Date.now(), updatedAtMs: Date.now(), files: new Map() };
+      txs.set(txId, entry);
+    }
+    entry.version += 1;
+    entry.updatedAtMs = Date.now();
+
+    for (const [rel, normContent] of Object.entries(val.normalized)) {
+      const abs = path.resolve(repoRoot, rel);
+      const diskExists = fs.existsSync(abs) && fs.statSync(abs).isFile();
+      const prevMeta = entry.files.get(rel);
+      const baseHash = prevMeta ? prevMeta.baseHash : diskExists ? fnv1aHex(fs.readFileSync(abs, 'utf8')) : null;
+
+      if (normContent === null) {
+        // Tombstone deletion: if file exists on disk, retain explicit tombstone so RAM host masks it as deleted!
+        if (diskExists || prevMeta?.baseHash !== null) {
+          entry.files.set(rel, { content: null, deleted: true, baseHash });
+        } else {
+          entry.files.delete(rel);
+        }
+      } else {
+        entry.files.set(rel, { content: String(normContent), deleted: false, baseHash });
+      }
+    }
+
+    const crossTxConflicts = [];
+    for (const [otherId, otherEntry] of txs.entries()) {
+      if (otherId === txId) continue;
+      for (const [rel, meta] of entry.files.entries()) {
+        if (otherEntry.files.has(rel)) {
+          const om = otherEntry.files.get(rel);
+          if (om.content !== meta.content || Boolean(om.deleted) !== Boolean(meta.deleted)) {
+            crossTxConflicts.push({ other_tx_id: otherId, tx_id: otherId, file: rel });
+          }
+        }
+      }
+    }
+
+    const staleDiskConflicts = computeStaleDiskConflicts(repoRoot, entry);
+
+    const mergedOverlay = {};
+    for (const [rel, meta] of entry.files.entries()) {
+      mergedOverlay[rel] = meta.deleted ? null : meta.content;
+    }
+
+    let checkRes = { ok: true, overlay_errors: [], downstream_errors: [], elapsed_ms: 0 };
+    if (check) {
+      checkRes = checkOverlay(repoRoot, mergedOverlay);
+    }
+
+    entry.state = checkRes.ok ? 'VERIFIED' : 'OPEN';
+    persistRepoTxs(repoRoot, txs);
+
+    const ok = checkRes.ok && crossTxConflicts.length === 0;
+    const elapsedMs = Math.round((performance.now() - t0) * 10) / 10;
+    recordRepoEvent(repoRoot, 'tx.put', {
+      ok,
+      tx_id: txId,
+      version: entry.version,
+      state: entry.state,
+      files: entry.files.size,
+      cross_tx_conflicts: crossTxConflicts.length,
+      stale_disk_conflicts: staleDiskConflicts.length,
+      elapsed_ms: elapsedMs,
+      error_code: ok ? null : checkRes.error_code || 'SWARM_E_CROSS_TX_CONFLICT',
+    });
+
+    return {
+      ok,
+      tx_id: txId,
+      version: entry.version,
+      state: entry.state,
+      tx_file_count: entry.files.size,
+      tx_files: Array.from(entry.files.keys()).sort(),
+      typecheck_ok: checkRes.ok,
+      overlay_errors: checkRes.overlay_errors,
+      downstream_errors: checkRes.downstream_errors,
+      cross_tx_conflicts: crossTxConflicts,
+      stale_disk_conflicts: staleDiskConflicts,
+      elapsed_ms: elapsedMs,
+    };
+  }
+
+  function txGet(repoArg, txId) {
+    const rawRepo = path.resolve(repoArg);
+    const repoRoot = fs.existsSync(rawRepo) ? fs.realpathSync(rawRepo) : rawRepo;
+    const entry = getRepoTxs(repoRoot).get(txId);
+    const overlay = {};
+    if (entry) {
+      for (const [rel, meta] of entry.files.entries()) {
+        overlay[rel] = meta.deleted ? null : meta.content;
+      }
+    }
+    return {
+      ok: true,
+      tx_id: txId,
+      exists: Boolean(entry),
+      version: entry ? entry.version : 0,
+      state: entry ? entry.state : null,
+      overlay,
+      stale_disk_conflicts: computeStaleDiskConflicts(repoRoot, entry),
+    };
+  }
+
+  function txList(repoArg) {
+    const rawRepo = path.resolve(repoArg);
+    const repoRoot = fs.existsSync(rawRepo) ? fs.realpathSync(rawRepo) : rawRepo;
+    const out = [];
+    for (const [id, entry] of getRepoTxs(repoRoot).entries()) {
+      out.push({
+        tx_id: id,
+        version: entry.version,
+        state: entry.state,
+        updated_at_ms: entry.updatedAtMs,
+        files: Array.from(entry.files.keys()).sort(),
+      });
+    }
+    return { ok: true, transactions: out };
+  }
+
+  function txClear(repoArg, txId = null) {
+    const rawRepo = path.resolve(repoArg);
+    const repoRoot = fs.existsSync(rawRepo) ? fs.realpathSync(rawRepo) : rawRepo;
+    const txs = getRepoTxs(repoRoot);
+    if (txId) {
+      txs.delete(txId);
+    } else {
+      txs.clear();
+    }
+    persistRepoTxs(repoRoot, txs);
+    recordRepoEvent(repoRoot, 'tx.clear', { ok: true, cleared: txId || 'all', remaining: txs.size });
+    return { ok: true, cleared: txId || 'all', remaining: txs.size };
+  }
+
+  function txCompose(repoArg, txIds = null) {
+    const t0 = performance.now();
+    const rawRepo = path.resolve(repoArg);
+    const repoRoot = fs.existsSync(rawRepo) ? fs.realpathSync(rawRepo) : rawRepo;
+    const txs = getRepoTxs(repoRoot);
+    const ids = Array.isArray(txIds) && txIds.length > 0 ? txIds : Array.from(txs.keys());
+
+    const byFile = new Map();
+    for (const id of ids) {
+      const entry = txs.get(id);
+      if (!entry) continue;
+      for (const [rel, meta] of entry.files.entries()) {
+        if (!byFile.has(rel)) byFile.set(rel, []);
+        byFile.get(rel).push({
+          tx_id: id,
+          content: meta.deleted ? null : meta.content,
+          deleted: Boolean(meta.deleted),
+          baseHash: meta.baseHash,
+        });
+      }
+    }
+
+    const disjointOverlay = {};
+    const overlappingFiles = [];
+    for (const [rel, list] of Array.from(byFile.entries()).sort((a, b) => a[0].localeCompare(b[0]))) {
+      const distinctPayloads = new Set(list.map((x) => (x.deleted ? '__TOMBSTONE__' : x.content)));
+      if (list.length === 1 || distinctPayloads.size === 1) {
+        disjointOverlay[rel] = list[0].deleted ? null : list[0].content;
+      } else {
+        const abs = path.resolve(repoRoot, rel);
+        const baseContent = fs.existsSync(abs) && fs.statSync(abs).isFile() ? fs.readFileSync(abs, 'utf8') : null;
+        const variants = {};
+        for (const item of list) variants[item.tx_id] = item.deleted ? null : item.content;
+        overlappingFiles.push({
+          path: rel,
+          tx_ids: list.map((x) => x.tx_id),
+          base_content: baseContent,
+          variants,
+        });
+      }
+    }
+
+    const elapsedMs = Math.round((performance.now() - t0) * 10) / 10;
+    recordRepoEvent(repoRoot, 'tx.compose', {
+      ok: true,
+      tx_count: ids.length,
+      disjoint_files: Object.keys(disjointOverlay).length,
+      overlapping_files: overlappingFiles.length,
+      elapsed_ms: elapsedMs,
+    });
+
+    return {
+      ok: true,
+      tx_ids: ids,
+      disjoint_overlay: disjointOverlay,
+      overlapping_files: overlappingFiles,
+      can_auto_merge_all: overlappingFiles.length === 0,
+      elapsed_ms: elapsedMs,
+    };
+  }
+
+  return { indexRepo, checkOverlay, txPut, txGet, txList, txClear, txCompose };
+}
+
+function isDaemonPidAlive(sockPath) {
+  try {
+    const pidFile = daemonMetaPathFor(sockPath, '.pid');
+    if (!isWindowsNamedPipe(sockPath) && !fs.existsSync(sockPath)) return false;
+    if (!fs.existsSync(pidFile)) return false;
+    const raw = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+    const pid = Number(raw?.pid);
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function startDaemonServer(realTsLib, sockPath) {
+  if (isDaemonPidAlive(sockPath)) {
+    return null;
+  }
+  const engine = createRepoDaemonEngine(realTsLib);
+  if (!isWindowsNamedPipe(sockPath)) {
+    try {
+      fs.unlinkSync(sockPath);
+    } catch {}
+  }
+
+  let idleTimer = null;
+  let inFlightCount = 0;
+  const server = net.createServer((conn) => {
+    resetIdle();
+    let buf = '';
+    conn.setEncoding('utf8');
+    conn.on('data', (chunk) => {
+      buf += chunk;
+      if (Buffer.byteLength(buf, 'utf8') > MAX_RPC_FRAME_BYTES) {
+        buf = '';
+        conn.write(
+          JSON.stringify({
+            ok: false,
+            error_code: SWARM_ERROR_CODES.PAYLOAD_TOO_LARGE,
+            error: `Daemon RPC frame exceeds ${MAX_RPC_FRAME_BYTES} byte limit.`,
+          }) + '\n'
+        );
+        return;
+      }
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        inFlightCount += 1;
+        resetIdle();
+        let resp;
+        try {
+          const req = JSON.parse(line);
+          if (req.op === 'ping') resp = { ok: true, pong: true, pid: process.pid };
+          else if (req.op === 'index') resp = engine.indexRepo(req.repo);
+          else if (req.op === 'check_overlay') resp = engine.checkOverlay(req.repo, req.overlay || {});
+          else if (req.op === 'tx_put')
+            resp = engine.txPut(req.repo, req.tx_id, req.overlay || {}, req.check !== false, {
+              expectedVersion: req.expected_version ?? null,
+            });
+          else if (req.op === 'tx_get') resp = engine.txGet(req.repo, req.tx_id);
+          else if (req.op === 'tx_list') resp = engine.txList(req.repo);
+          else if (req.op === 'tx_clear') resp = engine.txClear(req.repo, req.tx_id || null);
+          else if (req.op === 'tx_compose') resp = engine.txCompose(req.repo, req.tx_ids || null);
+          else resp = { ok: false, error: `unknown op: ${req.op}` };
+        } catch (err) {
+          resp = { ok: false, error: String(err && err.message ? err.message : err) };
+        } finally {
+          inFlightCount = Math.max(0, inFlightCount - 1);
+          resetIdle();
+        }
+        conn.write(JSON.stringify(resp) + '\n');
+      }
+    });
+  });
+
+  function shutdown(force = false) {
+    if (!force && inFlightCount > 0) {
+      resetIdle();
+      return;
+    }
+    if (idleTimer) clearTimeout(idleTimer);
+    try {
+      const pidFile = daemonMetaPathFor(sockPath, '.pid');
+      if (fs.existsSync(pidFile)) {
+        const raw = JSON.parse(fs.readFileSync(pidFile, 'utf8'));
+        if (Number(raw?.pid) === process.pid) {
+          fs.unlinkSync(pidFile);
+          if (!isWindowsNamedPipe(sockPath)) fs.unlinkSync(sockPath);
+        }
+      } else if (!isWindowsNamedPipe(sockPath)) {
+        fs.unlinkSync(sockPath);
+      }
+    } catch {}
+    try {
+      server.close();
+    } catch {}
+    process.exit(0);
+  }
+
+  process.once('SIGTERM', () => shutdown(true));
+  process.once('SIGINT', () => shutdown(true));
+
+  function resetIdle() {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => shutdown(false), IDLE_MS);
+    if (idleTimer.unref) idleTimer.unref();
+  }
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(sockPath, resolve);
+  });
+  try {
+    fs.writeFileSync(
+      daemonMetaPathFor(sockPath, '.pid'),
+      JSON.stringify({ pid: process.pid, started_at: Date.now() }),
+      'utf8'
+    );
+  } catch {}
+  resetIdle();
+  return server;
+}
+
+function sendRpcOnce(sockPath, payload, timeoutMs = 90_000) {
+  return new Promise((resolve, reject) => {
+    const client = net.createConnection(sockPath);
+    let buf = '';
+    let settled = false;
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(val);
+    };
+    const timer = setTimeout(() => {
+      client.destroy();
+      const err = new Error('swarm-repo daemon RPC timeout');
+      err.code = 'ETIMEDOUT';
+      finish(reject, err);
+    }, timeoutMs);
+
+    client.setEncoding('utf8');
+    client.on('connect', () => {
+      client.write(JSON.stringify(payload) + '\n');
+    });
+    client.on('data', (chunk) => {
+      buf += chunk;
+      const nl = buf.indexOf('\n');
+      if (nl !== -1) {
+        const line = buf.slice(0, nl);
+        client.end();
+        try {
+          finish(resolve, JSON.parse(line));
+        } catch (e) {
+          finish(reject, e);
+        }
+      }
+    });
+    client.on('error', (err) => {
+      finish(reject, err);
+    });
+    client.on('close', () => {
+      if (!settled) {
+        const err = new Error('swarm-repo daemon closed socket before sending response');
+        err.code = 'ECONNRESET';
+        finish(reject, err);
+      }
+    });
+  });
+}
+
+export async function ensureDaemonRunning(repoRoot) {
+  const realTsLib = resolveTsLib(repoRoot);
+  const sockPath = socketPathFor(realTsLib);
+  if (isDaemonPidAlive(sockPath)) return sockPath;
+  try {
+    const pong = await sendRpcOnce(sockPath, { op: 'ping' }, 1200);
+    if (pong && pong.ok) return sockPath;
+  } catch {}
+
+  // Serialize cold daemon spawns across 20+ simultaneous MCP/CLI processes via atomic PID lockfile
+  return withFileLock(
+    daemonMetaPathFor(sockPath, '.spawn.lock'),
+    async () => {
+      if (isDaemonPidAlive(sockPath)) return sockPath;
+      try {
+        const pong = await sendRpcOnce(sockPath, { op: 'ping' }, 1200);
+        if (pong && pong.ok) return sockPath;
+      } catch {}
+
+      const child = spawn(process.execPath, [SELF_PATH, '--daemon', realTsLib, sockPath], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+
+      const deadline = Date.now() + 20_000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 40));
+        if (isDaemonPidAlive(sockPath)) return sockPath;
+        try {
+          const pong = await sendRpcOnce(sockPath, { op: 'ping' }, 800);
+          if (pong && pong.ok) return sockPath;
+        } catch {}
+      }
+      throw new Error(`Failed to start swarm-repo daemon at ${sockPath}`);
+    },
+    { timeoutMs: 25_000, staleMs: 45_000, label: 'daemon-spawn' }
+  );
+}
+
+const TRANSIENT_RPC_CODES = new Set(['ECONNRESET', 'ECONNREFUSED', 'ENOENT', 'EPIPE']);
+
+export async function rpcDaemon(repoRoot, payload) {
+  const absRepo = path.resolve(repoRoot);
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const sockPath = await ensureDaemonRunning(absRepo);
+      return await sendRpcOnce(sockPath, { ...payload, repo: absRepo });
+    } catch (err) {
+      lastErr = err;
+      if (!err || !TRANSIENT_RPC_CODES.has(err.code) || attempt === 2) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 20 * (attempt + 1)));
+    }
+  }
+  throw lastErr;
+}
+
+async function cliMain() {
+  const argv = process.argv.slice(2);
+  if (argv[0] === '--daemon') {
+    await startDaemonServer(argv[1], argv[2]);
+    return;
+  }
+  if (argv.length >= 2) {
+    const op = argv[0];
+    const repo = path.resolve(argv[1]);
+    if (op === 'index') {
+      process.stdout.write(JSON.stringify(await rpcDaemon(repo, { op: 'index' })) + '\n');
+    } else if (op === 'check') {
+      const ov = argv[2] ? JSON.parse(fs.readFileSync(argv[2], 'utf8')) : {};
+      process.stdout.write(JSON.stringify(await rpcDaemon(repo, { op: 'check_overlay', overlay: ov })) + '\n');
+    }
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === SELF_PATH) {
+  cliMain().catch((err) => {
+    process.stderr.write(String(err && err.stack ? err.stack : err) + '\n');
+    process.exit(1);
+  });
+}

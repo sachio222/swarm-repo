@@ -1,0 +1,54 @@
+{
+  "name": "swarm-repo",
+  "version": "1.6.6",
+  "description": "Zero-worktree parallel TypeScript, JavaScript/JSX, Vite, and Next.js nanobot engine: resident AST daemon, 1-hop prompt slicing, RAM overlay & blast-radius checker, crash-atomic WAL, MCP server, and 3-wave runner.",
+  "license": "MIT",
+  "author": "Jake Krajewski",
+  "homepage": "https://swarm-repo.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sachio222/swarm-repo.git"
+  },
+  "bugs": {
+    "url": "https://github.com/sachio222/swarm-repo/issues"
+  },
+  "keywords": [
+    "mcp",
+    "multi-agent",
+    "typescript",
+    "vite",
+    "nextjs",
+    "react",
+    "jsx",
+    "tsx",
+    "compiler",
+    "mvcc",
+    "git-worktree",
+    "coding-agents"
+  ],
+  "type": "module",
+  "bin": {
+    "swarm-repo": "bin/swarm-repo.mjs"
+  },
+  "exports": {
+    ".": "./src/engine.mjs",
+    "./runner": "./src/runner.mjs",
+    "./mcp": "./src/mcp.mjs",
+    "./init": "./src/init.mjs",
+    "./adapters": "./src/adapters.mjs",
+    "./contracts": "./src/contracts.mjs",
+    "./observability": "./src/observability.mjs"
+  },
+  "files": [
+    "bin/**",
+    "src/**",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.10.0"
+  },
+  "dependencies": {
+    "typescript": ">=5.5.0 <7.0.0"
+  }
+}
