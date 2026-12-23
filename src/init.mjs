@@ -78,7 +78,9 @@ npx swarm-repo run "Refactor quote_engine and add Checkout V2 TSX cards" --repo 
 
 ## Mode B: Zero-Key Native Subagent Waves & Concurrent Sessions (MCP tools or CLI \`--tx\`)
 
-**Zero-Restart CLI Fallback:** If \`swarm_doctor\` is loaded as an MCP tool in the current session, use the \`swarm_*\` MCP tools. If MCP has not been reloaded in the current editor chat yet, run the identical \`npx swarm-repo <cmd> ... --tx <id>\` CLI twins immediately (\`npx swarm-repo ticket-slice . <ticket.md>\`, \`npx swarm-repo check . <overlay.json> --tx wave1\`, \`npx swarm-repo blast-radius . <stubs.json>\`, \`npx swarm-repo slice . <file> --tx wave1\`, \`npx swarm-repo verify . --tx wave1\`, \`npx swarm-repo apply . --tx wave1\`, \`npx swarm-repo undo .\`) so no editor restart is needed for the first wave.
+**Zero-Restart CLI Fallback:** If \`swarm_doctor\` is loaded as an MCP tool in the current session, use the \`swarm_*\` MCP tools. If MCP has not been reloaded in the current editor chat yet, run the identical \`npx swarm-repo <cmd> ... --tx <id>\` CLI twins immediately (\`npx swarm-repo ticket-slice . "<task-or-ticket.md>"\`, \`npx swarm-repo check . '{"src/foo.ts":"export ..."}' --tx wave1\`, \`npx swarm-repo blast-radius . '{"src/foo.ts":"export ..."}'\`, \`npx swarm-repo slice . <file> --tx wave1\`, \`npx swarm-repo apply . --tx wave1\`, \`npx swarm-repo undo .\`) so no editor restart is needed for the first wave.
+- **Overlay payload schema:** Every \`overlay\` argument (and CLI \`<overlay.json-or-inline-json>\`) is a flat JSON map \`{"src/path.ts": "full file content", "src/deleted.ts": null}\` (accepts a JSON file path, inline JSON string, or \`-\` stdin).
+- **Single-pass Wave 3 verification:** \`npx swarm-repo apply . --tx wave1\` (and \`swarm_verify_and_apply({ tx_id: "wave1", apply: true })\`) automatically runs full copy-on-write test verification before writing to disk; use \`verify . --tx wave1 --selective\` only for sub-second mid-wave checks without promoting.
 
 1. **Slice the repository surface (~90% fewer tokens than reading every file):**
    - MCP: \`swarm_ticket_slice({ ticket })\`
@@ -174,7 +176,7 @@ export async function initRepository(
     mcp_server_entry: mcpEntry,
     next_steps: [
       'If swarm_doctor is loaded as an MCP tool in this chat, use the swarm_* MCP tools directly.',
-      'If MCP has not been reloaded yet, run the --tx CLI twins immediately without restarting your editor (npx swarm-repo ticket-slice . <ticket.md>, check --tx wave1, slice --tx wave1, verify --tx wave1, apply --tx wave1), or reload your MCP window to activate MCP tools.',
+      'If MCP has not been reloaded yet, run the --tx CLI twins immediately without restarting your editor (npx swarm-repo ticket-slice . "<task>", check . \'{"src/file.ts":"..."}\' --tx wave1, slice . src/file.ts --tx wave1, apply . --tx wave1), or reload your MCP window to activate MCP tools.',
       'Roll back the latest committed wave at any time with swarm_undo or npx swarm-repo undo .',
     ],
   };

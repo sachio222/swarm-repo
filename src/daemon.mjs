@@ -326,6 +326,53 @@ export function createRepoDaemonEngine(realTsLib) {
           if (JS_ONLY_EXT_RE.test(ovAbs)) mergedOptions.allowJs = true;
         }
       }
+
+      // When overlay targets include test files on split-tsconfig repos (e.g. root `include: ["src"]`, `types: []`
+      // + `tests/tsconfig.json` with `types: ["vitest/globals"]`), merge test tsconfig `types`/`paths` and relax
+      // `isolatedDeclarations` so ambient test globals (`describe`, `test`, `expect`) check cleanly in RAM.
+      const hasOverlayTest = extraOverlayAbsPaths.some((p) =>
+        /(?:^|[/\\])(?:tests?|__tests__|spec)[/\\]|\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|ts|js)$/i.test(p)
+      );
+      if (hasOverlayTest) {
+        let testTsCfg = null;
+        for (const cand of ['tests/tsconfig.json', 'test/tsconfig.json', 'tsconfig.test.json', 'tsconfig.spec.json']) {
+          const absCand = path.join(repoRoot, cand);
+          if (fs.existsSync(absCand)) {
+            testTsCfg = absCand;
+            break;
+          }
+        }
+        if (testTsCfg) {
+          const tRead = ts.readConfigFile(testTsCfg, ts.sys.readFile);
+          if (!tRead.error) {
+            const tDir = path.dirname(testTsCfg);
+            const tParsed = ts.parseJsonConfigFileContent(tRead.config, ts.sys, tDir, undefined, testTsCfg);
+            if (Array.isArray(tParsed.options?.types) && tParsed.options.types.length > 0) {
+              const curTypes = Array.isArray(mergedOptions.types) ? mergedOptions.types : [];
+              mergedOptions.types = Array.from(new Set([...curTypes, ...tParsed.options.types]));
+            }
+            if (!tParsed.options?.isolatedDeclarations && mergedOptions.isolatedDeclarations) {
+              mergedOptions.isolatedDeclarations = false;
+            }
+            if (tParsed.options?.paths) {
+              const tBase = tParsed.options.baseUrl ? path.resolve(tDir, tParsed.options.baseUrl) : tDir;
+              const rebasedPaths = {};
+              for (const [pat, targets] of Object.entries(tParsed.options.paths)) {
+                if (!Array.isArray(targets)) continue;
+                rebasedPaths[pat] = targets.map((tg) => {
+                  const absTg = path.resolve(tBase, tg);
+                  const relTg = toPosix(path.relative(mergedOptions.baseUrl ? path.resolve(repoRoot, mergedOptions.baseUrl) : repoRoot, absTg));
+                  return relTg.startsWith('.') ? relTg : `./${relTg}`;
+                });
+              }
+              mergedOptions.paths = { ...rebasedPaths, ...(mergedOptions.paths || {}) };
+            }
+          }
+        } else if (mergedOptions.isolatedDeclarations) {
+          mergedOptions.isolatedDeclarations = false;
+        }
+      }
+
       if (deletedAbsSet) {
         for (const delAbs of deletedAbsSet) fileSet.delete(delAbs);
       }
@@ -867,6 +914,58 @@ declare module 'node:assert' {
 }
 `.trimStart();
 
+const TEST_GLOBALS_AMBIENT_DTS = `
+declare function describe(name: string | number | Function, fn: () => void | Promise<void>): void;
+declare namespace describe {
+  var skip: typeof describe;
+  var only: typeof describe;
+  var todo: (name: string) => void;
+  var each: (...args: any[]) => any;
+}
+declare function test(name: string, fn?: (ctx?: any) => void | Promise<void>, timeout?: number): void;
+declare namespace test {
+  var skip: typeof test;
+  var only: typeof test;
+  var todo: (name: string) => void;
+  var each: (...args: any[]) => any;
+  var fails: typeof test;
+}
+declare var it: typeof test;
+declare function expect(actual: any, message?: string): any;
+declare namespace expect {
+  function extend(matchers: Record<string, any>): void;
+  function any(ctor: any): any;
+  function anything(): any;
+  function arrayContaining(arr: any[]): any;
+  function objectContaining(obj: Record<string, any>): any;
+  function stringContaining(str: string): any;
+  function stringMatching(re: string | RegExp): any;
+  function assertions(n: number): void;
+  function hasAssertions(): void;
+}
+declare function beforeAll(fn: () => any, timeout?: number): void;
+declare function afterAll(fn: () => any, timeout?: number): void;
+declare function beforeEach(fn: () => any, timeout?: number): void;
+declare function afterEach(fn: () => any, timeout?: number): void;
+declare const vi: Record<string, any>;
+declare const jest: Record<string, any>;
+`.trimStart();
+
+function repoUsesAmbientTestGlobals(repoRoot) {
+  for (const cfg of ['vitest.config.ts', 'vitest.config.mts', 'vitest.config.js', 'vitest.config.mjs', 'vite.config.ts', 'vite.config.js', 'vite.config.mjs']) {
+    const p = path.join(repoRoot, cfg);
+    if (fs.existsSync(p)) {
+      try {
+        if (/\bglobals\s*:\s*true\b/.test(fs.readFileSync(p, 'utf8'))) return true;
+      } catch {}
+    }
+  }
+  for (const jcfg of ['jest.config.ts', 'jest.config.js', 'jest.config.mjs', 'jest.config.cjs', 'jest.config.json']) {
+    if (fs.existsSync(path.join(repoRoot, jcfg))) return true;
+  }
+  return false;
+}
+
 function hasTypesNode(repoRoot) {
   let cur = repoRoot;
   for (let i = 0; i < 6; i++) {
@@ -916,6 +1015,25 @@ function hasTypesNode(repoRoot) {
       const ambientAbs = path.join(realRepo, '__swarm_node_test_ambient__.d.ts');
       overlayMap.set(ambientAbs, NODE_TEST_AMBIENT_DTS);
       effectiveFileNames.push(ambientAbs);
+    }
+    const overlayHasTestFile = Array.from(overlayAbsSet).some((p) =>
+      /(?:^|[/\\])(?:tests?|__tests__|spec)[/\\]|\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|ts|js)$/i.test(p)
+    );
+    if (!synthesizedJsMode && overlayHasTestFile) {
+      const activeTypes = Array.isArray(checkOpts.types) ? checkOpts.types : null;
+      const hasVitestOrJestTypes =
+        activeTypes &&
+        activeTypes.some((t) => t === 'vitest/globals' || t === 'jest' || t === '@types/jest') &&
+        (fs.existsSync(path.join(realRepo, 'node_modules/vitest/globals.d.ts')) ||
+          fs.existsSync(path.join(realRepo, 'node_modules/@types/jest/index.d.ts')));
+      if (!hasVitestOrJestTypes && (repoUsesAmbientTestGlobals(realRepo) || (activeTypes && activeTypes.includes('vitest/globals')))) {
+        const testGlobalsAbs = path.join(realRepo, '__swarm_test_globals_ambient__.d.ts');
+        overlayMap.set(testGlobalsAbs, TEST_GLOBALS_AMBIENT_DTS);
+        effectiveFileNames.push(testGlobalsAbs);
+        if (activeTypes && activeTypes.includes('vitest/globals') && !fs.existsSync(path.join(realRepo, 'node_modules/vitest/globals.d.ts'))) {
+          checkOpts.types = activeTypes.filter((t) => t !== 'vitest/globals');
+        }
+      }
     }
     const prevProgram = repoCheckProgramCache.get(realRepo);
     const host = makeHost(realRepo, checkOpts, overlayMap, prevProgram, deletedAbsSet);

@@ -1,4 +1,8 @@
-# `swarm-repo` (v1.6.6)
+# `swarm-repo` (v1.6.7)
+
+[![Cross-OS Smoke & Transaction CI](https://github.com/sachio222/swarm-repo/actions/workflows/ci.yml/badge.svg)](https://github.com/sachio222/swarm-repo/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/swarm-repo?color=10E589&label=npm)](https://www.npmjs.com/package/swarm-repo)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
 `swarm-repo` runs parallel single-turn TypeScript, JavaScript, React/JSX (`.tsx` & `.jsx`), **Vite**, and **Next.js** nanobots, and merges concurrent coding sessions, directly in memory against a single Git checkout without creating `git worktree` branches or stalling in serial `git merge` queues.
 
@@ -15,7 +19,7 @@
 - **Next.js & React (`.ts` / `.tsx`):** Supports `"jsx": "preserve"`, JSONC comments + `"extends"` chains, `@/*` `paths` aliases, CSS Modules (`*.module.css` identity Proxy), and `.svg`/`.png` asset imports.
 - **Node (`>= 20.10.0`) + Vitest / Jest / `node:test`:** Supports Node 20, 22 LTS, and 24 LTS out of the box (with zero-thread `module.registerHooks` active automatically on Node `>= 22.15`), auto-detects `vitest`, `jest`, or native `node --test`, skips `.next`/`.turbo`/`dist`/`coverage` caches during `O(1)` hardlink staging, and baseline-filters pre-existing errors in untouched legacy files so brownfield waves never stall on unrelated dormant code.
 
-## Distributed Safety & Crash-Recovery Guarantees (`v1.6.6`)
+## Distributed Safety & Crash-Recovery Guarantees (`v1.6.7`)
 
 - **Dirty-Worktree & Branch-Drift Refusal (`SWARM_E_DIRTY_WORKTREE`, `SWARM_E_STALE_BASE`):** Promotion refuses to overwrite uncommitted Git edits unless `--allow-dirty` is passed, and refuses to promote transactions whose underlying disk files drifted after `tx_id` opened (such as an external `git pull` or branch switch) unless `--allow-stale` is passed.
 - **Path & Symlink Sandbox (`SWARM_E_PATH_SANDBOX`, `SWARM_E_PAYLOAD_TOO_LARGE`):** Rejects `../` traversal, null bytes, symlink escapes outside `repoRoot`, writes into `.git/**`, `node_modules/**`, or `.env` secret files, overlays above `4 MiB` per file, and socket frames above `32 MiB`.

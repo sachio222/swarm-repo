@@ -623,8 +623,9 @@ export class RepoEngine {
     const indexObj = idx || (await this.index());
     const files = indexObj.files || {};
     const knownMap = { ...files, ...(stubs || {}) };
-    const targets = targetPaths.map((p) => toPosix(p));
+    const targets = targetPaths.map((p) => toPosix(p).replace(/^\.\//, ''));
     const directDeps = new Set();
+    const siblingTestHints = [];
 
     for (const t of targets) {
       if (t in stubs) {
@@ -636,6 +637,70 @@ export class RepoEngine {
           const srcImporters = (files[t].importers || []).filter((x) => !isTestPath(x));
           if (srcImporters.length <= maxImporters) {
             for (const imp of srcImporters) directDeps.add(imp);
+          }
+        }
+      } else if (!(t in stubs)) {
+        const diskAbs = path.join(this.repo, t);
+        if (fs.existsSync(diskAbs) && fs.statSync(diskAbs).isFile()) {
+          try {
+            const diskCode = fs.readFileSync(diskAbs, 'utf8');
+            for (const dep of this.extractRepoImports(t, diskCode, knownMap)) directDeps.add(dep);
+          } catch {}
+        }
+      }
+
+      // When slicing for an unindexed or brand-new test target (e.g. `tests/array/windowed.test.ts`),
+      // infer its matching `src/...` subject module(s) by stem and surface 1 sibling test import header.
+      if (isTestPath(t)) {
+        const noExt = t.replace(/\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|ts|js)$/i, '').replace(/\.(?:tsx|jsx|mts|cts|mjs|ts|js)$/i, '');
+        const relStem = noExt.replace(/^(?:tests?|__tests__|spec)\//i, '').replace(/\/__tests__\//i, '/');
+        const baseStem = path.posix.basename(relStem);
+        const exactMatches = [];
+        const baseMatches = [];
+        for (const cand of Object.keys(knownMap)) {
+          if (isTestPath(cand) || isAmbientShim(cand) || knownMap[cand] === null) continue;
+          const candNoExt = cand.replace(/\.(?:tsx|jsx|mts|cts|mjs|ts|js)$/i, '');
+          if (candNoExt === relStem || candNoExt === `src/${relStem}` || candNoExt.endsWith(`/${relStem}`)) {
+            exactMatches.push(cand);
+          } else if (path.posix.basename(candNoExt) === baseStem) {
+            baseMatches.push(cand);
+          }
+        }
+        const chosenMatches = exactMatches.length > 0 ? exactMatches : baseMatches.length <= 3 ? baseMatches : [];
+        for (const m of chosenMatches) directDeps.add(m);
+
+        const diskAbs = path.join(this.repo, t);
+        if (!(t in stubs) && !fs.existsSync(diskAbs)) {
+          const sibSearchDirs = [path.posix.dirname(t), 'tests', 'test'];
+          let foundSib = null;
+          for (const sdir of sibSearchDirs) {
+            if (!sdir || sdir === '.') continue;
+            const absDir = path.join(this.repo, sdir);
+            if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) continue;
+            try {
+              const sibName = fs
+                .readdirSync(absDir)
+                .sort()
+                .find((f) => TEST_FILE_RE.test(f) && !f.endsWith('.d.ts'));
+              if (sibName) {
+                foundSib = toPosix(path.join(sdir, sibName));
+                break;
+              }
+            } catch {}
+          }
+          if (foundSib) {
+            try {
+              const sibLines = fs.readFileSync(path.join(this.repo, foundSib), 'utf8').split('\n');
+              const headerLines = [];
+              for (const ln of sibLines.slice(0, 14)) {
+                headerLines.push(ln);
+                if (/^\s*(?:describe|test|it)\s*\(/.test(ln)) break;
+              }
+              const preview = headerLines.join('\n').trim();
+              if (preview) {
+                siblingTestHints.push(`// --- SIBLING TEST IMPORT CONVENTION (${foundSib}) ---\n${preview}`);
+              }
+            } catch {}
           }
         }
       }
@@ -667,6 +732,9 @@ export class RepoEngine {
     }
 
     const sections = [];
+    if (siblingTestHints.length > 0) {
+      sections.push(Array.from(new Set(siblingTestHints)).join('\n\n'));
+    }
     if (repoDtsBlocks.length > 0) {
       sections.push('// --- 1-HOP EXISTING REPO `.d.ts` NEIGHBORHOOD ---\n' + repoDtsBlocks.join('\n\n'));
     }

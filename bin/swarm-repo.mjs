@@ -7,7 +7,7 @@ import { initRepository } from '../src/init.mjs';
 import { startMcpStdioServer } from '../src/mcp.mjs';
 import { runNanobotWaves } from '../src/runner.mjs';
 
-const HELP_TEXT = `swarm-repo v1.6.6 - Zero-worktree parallel TypeScript, JSX, Vite & Next.js nanobot engine
+const HELP_TEXT = `swarm-repo v1.6.7 - Zero-worktree parallel TypeScript, JSX, Vite & Next.js nanobot engine
 
 Commands:
   swarm-repo doctor [repo] [--smoke] [--json]
@@ -26,29 +26,29 @@ Commands:
       Starts the stdio Model Context Protocol server so logged-in IDE/CLI agents share in-memory
       tx_id overlays, blast-radius checks, and 1-hop AST slices with zero API-key setup.
 
-  swarm-repo ticket-slice <repo> <ticket.md>
+  swarm-repo ticket-slice <repo> <ticket.md-or-text>
       Extracts only the 1-hop .d.ts neighborhood referenced by a task (~90% smaller on 200+ file repos).
 
   swarm-repo slice <repo> <target1.ts> [target2.tsx ...] [--tx ID]
       Builds the minimal 2-4 file .d.ts + stub slice for one nanobot builder or test writer.
 
-  swarm-repo check <repo> <overlay.json> [--tx ID]
+  swarm-repo check <repo> <overlay.json-or-inline-json> [--tx ID]
       Catches broken downstream callers across the full repo in ~30 ms of RAM with zero disk writes.
 
-  swarm-repo blast-radius <repo> <stub-overlay.json>
+  swarm-repo blast-radius <repo> <stub-overlay.json-or-inline-json>
       Pinpoints every unlisted downstream src/ caller broken by a contract change so each gets a 1-turn migrator.
 
   swarm-repo tx-compose <repo> [tx1,tx2,...]
       Auto-merges disjoint files across concurrent RAM sessions on 1 checkout and isolates colliding shared files.
 
-  swarm-repo impact <repo> <overlay.json> [--tx ID]
+  swarm-repo impact <repo> [overlay.json] [--tx ID]
       Selects only test suites transitively importing touched src/ modules for sub-second repair loops.
 
   swarm-repo verify <repo> [overlay.json] [--tx ID] [--selective]
       Runs parallel Node .ts/.tsx tests in a hardlink copy-on-write staging tree without touching working-tree inodes.
 
   swarm-repo apply <repo> [overlay.json] [--tx ID] [--expected-version N] [--allow-dirty] [--allow-stale]
-      Commits verified files via a Two-Phase Write-Ahead Rollback Journal (WAL), rolling back automatically on mid-write faults.
+      Verifies tests in copy-on-write staging and commits via a Two-Phase Write-Ahead Rollback Journal (WAL).
 
   swarm-repo undo [repo] [journal_id] [--force]
       Restores the working tree from the latest COMMITTED WAL receipt (refusing to clobber post-commit edits unless --force).
@@ -58,6 +58,10 @@ Commands:
 
   swarm-repo index <repo> | swarm-repo map <repo> | swarm-repo tx-clear <repo> [tx_id]
       Inspects the cached bidirectional .d.ts import graph or resets active RAM transactions.
+
+Payload format:
+  <overlay.json> accepts a JSON file path, inline JSON '{"src/foo.ts":"export ...","src/old.ts":null}', or '-' (stdin).
+  <ticket.md> accepts a file path, inline task string, or '-' (stdin).
 `;
 
 function parseFlags(argv) {
@@ -79,9 +83,40 @@ function parseFlags(argv) {
   return { pos, flags };
 }
 
-function readOverlayArg(filePath) {
-  if (!filePath) return {};
-  return JSON.parse(fs.readFileSync(path.resolve(filePath), 'utf8'));
+function readOverlayArg(arg) {
+  if (!arg) return {};
+  const trimmed = String(arg).trim();
+  let raw;
+  if (trimmed === '-') {
+    raw = fs.readFileSync(0, 'utf8');
+  } else if (trimmed.startsWith('{')) {
+    raw = trimmed;
+  } else {
+    raw = fs.readFileSync(path.resolve(arg), 'utf8');
+  }
+  const parsed = JSON.parse(raw);
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    !Array.isArray(parsed) &&
+    parsed.overlay &&
+    typeof parsed.overlay === 'object' &&
+    !Array.isArray(parsed.overlay) &&
+    Object.keys(parsed).every((k) => ['overlay', 'tx_id', 'expected_version'].includes(k))
+  ) {
+    return parsed.overlay;
+  }
+  return parsed;
+}
+
+function readTextOrFileArg(arg) {
+  if (!arg) return '';
+  if (arg === '-') return fs.readFileSync(0, 'utf8');
+  const maybeFile = path.resolve(arg);
+  if (fs.existsSync(maybeFile) && fs.statSync(maybeFile).isFile()) {
+    return fs.readFileSync(maybeFile, 'utf8');
+  }
+  return String(arg);
 }
 
 async function main() {
@@ -93,6 +128,10 @@ async function main() {
 
   const cmd = rawArgs[0];
   const { pos, flags } = parseFlags(rawArgs.slice(1));
+  if (flags.help || pos.includes('-h')) {
+    process.stdout.write(HELP_TEXT);
+    return;
+  }
 
   if (cmd === 'mcp') {
     const repo = path.resolve(flags.repo || pos[0] || process.cwd());
@@ -149,7 +188,7 @@ async function main() {
       portable: Boolean(flags.portable),
     });
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
-    if (!flags.json) {
+    if (!flags.json && process.stdout.isTTY) {
       const next = Array.isArray(res.next_steps) ? res.next_steps.join('; ') : (res.next_steps || '');
       process.stderr.write(`swarm-repo init: indexed ${res.indexed_files} files, skill=${res.skill_installed}\n`);
       process.stderr.write(`MCP configs: mcp=${res.mcp_config_updated}, cursor=${res.cursor_mcp_config_updated}, vscode=${res.vscode_mcp_config_updated}\n`);
@@ -164,10 +203,7 @@ async function main() {
       process.exit(1);
     }
     const repo = path.resolve(flags.repo || process.cwd());
-    const maybeFile = path.resolve(pos[0]);
-    const ticketText = fs.existsSync(maybeFile) && fs.statSync(maybeFile).isFile()
-      ? fs.readFileSync(maybeFile, 'utf8')
-      : pos[0];
+    const ticketText = readTextOrFileArg(pos[0]);
     const res = await runNanobotWaves({
       repoRoot: repo,
       ticketText,
@@ -200,7 +236,11 @@ async function main() {
   } else if (cmd === 'map') {
     process.stdout.write((await eng.compactRepoMap()) + '\n');
   } else if (cmd === 'ticket-slice') {
-    const ticketTxt = fs.readFileSync(path.resolve(pos[1]), 'utf8');
+    if (!pos[1]) {
+      process.stderr.write('Usage: swarm-repo ticket-slice <repo> <ticket.md-or-inline-text>\n');
+      process.exit(1);
+    }
+    const ticketTxt = readTextOrFileArg(pos[1]);
     const res = await eng.sliceForTicket(ticketTxt);
     process.stdout.write(res.text + '\n');
   } else if (cmd === 'slice') {

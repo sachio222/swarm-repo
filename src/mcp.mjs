@@ -169,7 +169,7 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
         result: {
           protocolVersion: params?.protocolVersion || PROTOCOL_VERSION,
           capabilities: { tools: {} },
-          serverInfo: { name: 'swarm-repo', version: '1.6.6' },
+          serverInfo: { name: 'swarm-repo', version: '1.6.7' },
         },
       };
     }
