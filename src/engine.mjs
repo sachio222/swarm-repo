@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { detectProjectStack, extractViteConfigPaths } from './adapters.mjs';
 import { SWARM_ERROR_CODES, isDeleteTombstone, normalizeAndValidateOverlay } from './contracts.mjs';
 import { resolveTsLib, rpcDaemon } from './daemon.mjs';
@@ -23,6 +23,7 @@ import {
 
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 const TS_LOADER_PATH = path.join(SELF_DIR, 'ts_loader.mjs');
+const TS_LOADER_URL = pathToFileURL(TS_LOADER_PATH).href;
 const EXPORT_SYM_RE = /\bexport\s+(?:declare\s+)?(?:async\s+)?(?:function|interface|type|const|class|let|enum)\s+([A-Za-z_]\w*)/g;
 const TEST_FILE_RE = /\.(test|spec)\.(tsx|jsx|mts|cts|mjs|cjs|ts|js)$/i;
 const CONTRACT_PATH_RE = /(?:contract|\/types\/|types\.|schema|model|const|config|interface|shared|\/index\.)/i;
@@ -959,7 +960,11 @@ export class RepoEngine {
         }
       }
       if (nmSrc && fs.existsSync(nmSrc)) {
-        fs.symlinkSync(fs.realpathSync(nmSrc), path.join(stageDir, 'node_modules'));
+        fs.symlinkSync(
+          fs.realpathSync(nmSrc),
+          path.join(stageDir, 'node_modules'),
+          process.platform === 'win32' ? 'junction' : 'dir'
+        );
       }
 
       // On fresh clones or CI checkouts lacking an untracked `.env`, seed disposable `stageDir/.env` from `.env.example`
@@ -1044,7 +1049,7 @@ export class RepoEngine {
         (typeof (await import('node:module')).registerHooks !== 'function' ||
           childEnv.SWARM_FORCE_ASYNC_REGISTER === '1');
       const loaderArgs = useTsLoader
-        ? [...(useAsyncRegister ? ['--no-warnings'] : []), '--import', TS_LOADER_PATH]
+        ? [...(useAsyncRegister ? ['--no-warnings'] : []), '--import', TS_LOADER_URL]
         : [];
 
       const runRes = this._execRunnerOnFiles(runner, stageDir, childEnv, loaderArgs, chosenTests, timeoutMs);
