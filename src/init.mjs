@@ -1,5 +1,5 @@
-// 1-command zero-worktree onboarding (`npx swarm-repo init`) for any TypeScript or Next.js/React `.tsx` Git repository.
-// Pre-warms the RAM `.d.ts` daemon, writes `.agents/skills/swarm-repo/SKILL.md`, and merges portable `.mcp.json` config.
+// 1-command zero-worktree onboarding (`npx swarm-repo init`) for TypeScript, JavaScript/ESM, Vite, Next.js, and Python 3 repositories.
+// Pre-warms the RAM AST daemon, writes `.agents/skills/swarm-repo/SKILL.md`, and merges portable `.mcp.json` config.
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,44 +55,57 @@ function mergeMcpConfigFile(filePath, mcpEntry, { serversKey = 'mcpServers', ent
 export function buildAgentSkillMarkdown() {
   return `---
 name: swarm-repo
-description: Zero-worktree parallel TypeScript, JavaScript, React (.tsx & .jsx), Vite, and Next.js nanobot execution for multi-file edits (4+ files, cross-cutting API + UI changes, breaking shared contract refactors, or multi-session concurrent edits). Replaces git worktree branches and serial git merge queues with a ~30 ms in-memory contract stub lock, compiler-recruited blast-radius migration, 93-95% smaller 1-hop AST prompt slices, crash-atomic WAL apply, and instant undo.
+description: Zero-worktree parallel TypeScript, JavaScript/ESM, React (.tsx & .jsx), Vite, Next.js, and Python 3 nanobot execution plus lock-free N-workers-into-1-file keyed sharding (v1.7.0). Replaces git worktree branches and serial git merge queues for 4+ file changes, breaking shared contract refactors, 10-40 worker data/registry maps, and concurrent multi-session edits using ~30 ms RAM contract locks, 93-95% smaller 1-hop AST slices, optional URL liveness checks, crash-atomic WAL apply, and instant undo.
 ---
 
-# Zero-Worktree Parallel TypeScript, JSX, Vite & Next.js Waves (\`swarm-repo\`)
+# Zero-Worktree Parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python Waves (\`swarm-repo\` v1.7.0)
 
-Whenever a feature, breaking contract refactor, or component batch touches **4 or more TypeScript / JavaScript / \`.tsx\` / \`.jsx\` files** (or when multiple coding sessions share one checkout), use \`swarm-repo\` instead of creating \`git worktree\` branches. Isolated Git worktrees duplicate shared contract edits across branches and lose 60-80% of runtime resolving \`<<<<<<<\` merge conflicts; locking stubs in RAM first prevents branch conflicts before implementation begins.
+Whenever a feature, breaking contract refactor, or research/registry fan-out touches **4 or more TypeScript, JavaScript/ESM, \`.tsx\`, \`.jsx\`, or Python \`.py\` files** (or when 10-40 parallel workers populate one shared file, or multiple coding sessions share one checkout), use \`swarm-repo\` instead of creating \`git worktree\` branches. Isolated Git worktrees duplicate shared contract edits across branches and burn 60-80% of runtime resolving \`<<<<<<<\` merge conflicts; locking contracts and keyed shards in RAM first prevents collisions before any byte touches disk.
 
-*(Leave small 1-3 file bug fixes to a single agent, which uses fewer tokens than fanning out a wave.)*
+*(Keep small 1-3 file bug fixes in a single agent turn, which costs fewer tokens than fanning out a wave.)*
+
+## Supported Stacks (\`v1.7.0\`)
+
+- **TypeScript, Next.js & Vite (\`.ts\`, \`.tsx\`, \`.js\`, \`.jsx\`):** Full \`tsconfig.json\` (JSONC, \`extends\`, \`tsconfig.app.json\` project references, \`@/*\` paths), \`vite.config\` \`resolve.alias\`, and synthesized in-memory \`allowJs\` AST checking for zero-\`tsconfig\` Vite apps.
+- **Zero-Config Browser ES Module Folders (\`index.html\` + modular \`.js\`/\`.mjs\`):** Indexes and verifies native ES module websites with zero \`package.json\` or bundler config on disk.
+- **Python 3 (\`pyproject.toml\`, \`requirements.txt\`, or \`*.py\`):** Native Python stdlib \`ast\` \`.pyi\` 1-hop slicing, RAM syntax and cross-module import/symbol verification, and \`pytest\` or \`unittest\` copy-on-write staging (zero extra \`pip\` packages needed).
+- **Mixed \`Python + web/\` Full-Stack Contract-First Waves:** Lock the shared HTTP/JSON schema first, then run \`--tx\` waves on both the Python root/backend and the \`./web\` frontend (for Go or Rust backends, lock the JSON contract first and assign disjoint 1-file backend slices).
 
 ## Preflight Check (0 tokens, < 200 ms)
 
-Run \`swarm_doctor\` (MCP) or \`npx swarm-repo doctor --smoke\` to verify \`tsconfig.json\` (or synthesized zero-\`tsconfig\` Vite \`.js\`/\`.jsx\` mode), \`@/*\` / \`vite.config\` path aliases, baseline diagnostics, and end-to-end test execution (\`vitest\`, \`jest\`, or \`node:test\`).
+Run \`swarm_doctor\` (Model Context Protocol tool) or \`npx swarm-repo doctor --smoke\` to verify runtime health, module-graph resolution, baseline diagnostics, and end-to-end test execution (\`vitest\`, \`jest\`, \`node:test\`, \`pytest\`, or \`unittest\`).
 
-## Mode A: Direct 3-Wave Nanobot Runner (when \`GEMINI_API_KEY\` or \`OPENAI_API_KEY\` is set)
+## Mode A: Direct 3-Wave Nanobot Runner & Sharded Map-Reduce (when \`GEMINI_API_KEY\` or \`OPENAI_API_KEY\` is set)
 
-Runs Wave 1 (1-hop stub lock + RAM blast-radius caller discovery) -> Wave 2 (parallel single-file builders, caller migrators, and spec tests with 4-5x lower input tokens) -> Wave 3 (copy-on-write test verification & crash-atomic WAL apply):
+Runs Wave 1 (1-hop stub lock + RAM blast-radius caller discovery) -> Wave 2 (parallel single-file builders, caller migrators, and spec tests with 4-5x lower input tokens) -> Wave 3 (copy-on-write test verification, optional \`--verify-urls\` dead-link check, and crash-atomic WAL apply):
 
 \`\`\`sh
-npx swarm-repo run "Refactor quote_engine and add Checkout V2 TSX cards" --repo .
+npx swarm-repo run "Refactor quote_engine and add Checkout V2 cards" --repo .
+npx swarm-repo map "Find official state wildlife agency regulations URL" --items GA,SC,NC,TN --target src/shared/area-urls.mjs --export AREA_URLS --search --verify-urls --apply
 \`\`\`
 
 ## Mode B: Zero-Key Native Subagent Waves & Concurrent Sessions (MCP tools or CLI \`--tx\`)
 
-**Zero-Restart CLI Fallback:** If \`swarm_doctor\` is loaded as an MCP tool in the current session, use the \`swarm_*\` MCP tools. If MCP has not been reloaded in the current editor chat yet, run the identical \`npx swarm-repo <cmd> ... --tx <id>\` CLI twins immediately (\`npx swarm-repo ticket-slice . "<task-or-ticket.md>"\`, \`npx swarm-repo check . '{"src/foo.ts":"export ..."}' --tx wave1\`, \`npx swarm-repo blast-radius . '{"src/foo.ts":"export ..."}'\`, \`npx swarm-repo slice . <file> --tx wave1\`, \`npx swarm-repo apply . --tx wave1\`, \`npx swarm-repo undo .\`) so no editor restart is needed for the first wave.
-- **Overlay payload schema:** Every \`overlay\` argument (and CLI \`<overlay.json-or-inline-json>\`) is a flat JSON map \`{"src/path.ts": "full file content", "src/deleted.ts": null}\` (accepts a JSON file path, inline JSON string, or \`-\` stdin).
-- **Single-pass Wave 3 verification:** \`npx swarm-repo apply . --tx wave1\` (and \`swarm_verify_and_apply({ tx_id: "wave1", apply: true })\`) automatically extracts Vitest \`--project\` flags from \`package.json\` \`scripts.test\`, mirrors parent workspace siblings (\`../supabase\`, \`../fixtures\`, \`../scripts\`) in virtual copy-on-write staging with a 300s default suite budget, and writes to disk only when green. Pass \`--selective\` (\`selective: true\`) for AST-impacted tests only, \`--project <name>\` to override projects, or \`--test-timeout <seconds>\` (\`timeout_ms\`) for longer suites.
+**Zero-Restart CLI Fallback:** If \`swarm_doctor\` is active as an MCP tool in the current session, call the \`swarm_*\` MCP tools directly. If MCP has not been reloaded in the current editor chat yet, run the identical \`npx swarm-repo <cmd> ... --tx <id>\` CLI commands immediately (\`ticket-slice\`, \`check\`, \`shard\`, \`blast-radius\`, \`slice\`, \`verify\`, \`apply\`, \`undo\`) so no editor restart is required.
+- **Overlay payload schema:** Every \`overlay\` argument is a flat JSON map \`{"src/path.ts": "full file content", "src/deleted.ts": null}\` (accepts a JSON file path, inline JSON string, or \`-\` stdin).
+- **N-workers-into-1-file keyed sharding (\`swarm_tx_shard\` / \`swarm-repo shard\`):** When 10-40 parallel research or coding subagents must populate a single shared URL map, registry, route table, barrel export, Python dict, or JSON file, never have workers overwrite the whole file. Have each worker write ONLY its own key in RAM:
+  - MCP: \`swarm_tx_shard({ tx_id: "wave1", target: "src/shared/area-urls.mjs", shard_key: "GA", value: "https://georgiawildlife.com/hunting/regulations", export_name: "AREA_URLS" })\`
+  - CLI: \`npx swarm-repo shard . src/shared/area-urls.mjs GA '"https://georgiawildlife.com/hunting/regulations"' --export AREA_URLS --tx wave1\`
+  Pass \`check: false\` (\`--no-check\`) during high-fanout bursts so shards accumulate lock-free in RAM, then run one \`swarm_overlay_check\` / \`swarm_verify_and_apply\` across all keys at once.
+- **Opt-in URL liveness check (\`verify_urls: true\` / \`--verify-urls\`):** Pass \`verify_urls: true\` on \`swarm_verify_and_apply\` (or \`--verify-urls\` on \`verify\`, \`apply\`, \`run\`, or \`map\`) when waves emit external URLs so dead \`404\` links fail in staging before promotion (\`0\` network requests run unless enabled).
 
 1. **Slice the repository surface (~90% fewer tokens than reading every file):**
    - MCP: \`swarm_ticket_slice({ ticket })\`
-2. **Wave 1: Lock exported contract / function stubs in RAM (\`tx_id = "wave1"\`) & check blast radius:**
+2. **Wave 1: Lock exported contract stubs in RAM (\`tx_id = "wave1"\`) & check blast radius:**
    - Submit stubs to \`swarm_overlay_check({ tx_id: "wave1", overlay: stubs })\`.
-   - If refactoring an existing signature or deleting a file (\`null\` tombstone), call \`swarm_blast_radius({ overlay: stubs })\` to get the exact list of broken downstream \`src/\` callers in ~30 ms and recruit one 1-turn migration worker per caller.
-3. **Wave 2: Fan out 1-turn parallel subagents (1 file + \`swarm_target_slice\` per worker):**
-   - Give each subagent ONLY \`swarm_target_slice({ tx_id: "wave1", targets: ["src/..."] })\` (~3-4 KB) and check its output via \`swarm_overlay_check({ tx_id: "wave1", overlay: workerFiles })\` (pass \`expected_version\` for optimistic CAS when needed).
-   - When running multiple top-level agent sessions concurrently on 1 checkout (\`tx_id = "session-a"\`, \`"session-b"\`), merge them in memory via \`swarm_tx_compose({ tx_ids: ["session-a", "session-b"] })\`.
-4. **Wave 3: Verify in hardlink staging & promote via crash-atomic WAL (or roll back via \`undo\`):**
-   - Call \`swarm_verify_and_apply({ tx_id: "wave1", apply: true })\` (refuses to overwrite dirty Git files unless \`allow_dirty: true\`, and blocks stale base drift unless \`allow_stale: true\`).
-   - Use \`swarm_status\` to inspect active durable transactions and flight-recorder events, or \`swarm_undo\` (\`npx swarm-repo undo\`) to roll back the latest committed wave cleanly.
+   - If changing an existing signature or deleting a file (\`null\` tombstone), call \`swarm_blast_radius({ overlay: stubs })\` to list every broken downstream caller in ~30 ms and recruit one 1-turn migration worker per caller.
+3. **Wave 2: Fan out 1-turn parallel subagents (1 file via \`swarm_target_slice\`, or 1 key via \`swarm_tx_shard\`):**
+   - Give each file builder ONLY \`swarm_target_slice({ tx_id: "wave1", targets: ["src/..."] })\` (~3-4 KB) and validate via \`swarm_overlay_check({ tx_id: "wave1", overlay: workerFiles })\`.
+   - Give each registry/research shard worker its key and record via \`swarm_tx_shard({ tx_id: "wave1", target: "...", shard_key: "...", value: ... })\`.
+   - Merge concurrent top-level sessions (\`tx_id = "session-a"\`, \`"session-b"\`) in RAM via \`swarm_tx_compose({ tx_ids: ["session-a", "session-b"] })\`.
+4. **Wave 3: Verify in copy-on-write staging & promote via crash-atomic WAL (or roll back via \`undo\`):**
+   - Call \`swarm_verify_and_apply({ tx_id: "wave1", apply: true, verify_urls: false })\` (protects dirty Git files unless \`allow_dirty: true\`, and blocks stale base drift unless \`allow_stale: true\`).
+   - Inspect active durable transactions and events via \`swarm_status\`, or roll back the latest wave cleanly via \`swarm_undo\` (\`npx swarm-repo undo\`).
 `;
 }
 
@@ -105,11 +118,11 @@ export async function initRepository(
   if (!stack.supported) {
     if (Array.isArray(stack.subprojects) && stack.subprojects.length > 0) {
       throw new Error(
-        `No JS/TS config at ${absRepo} (${stack.language}), but found JS/TS subproject(s): ${stack.subprojects.map((s) => './' + s).join(', ')}. Run: npx swarm-repo init ./${stack.subprojects[0]} --portable`
+        `No supported module graph at ${absRepo} (${stack.language}), but found subproject(s): ${stack.subprojects.map((s) => './' + s).join(', ')}. Run: npx swarm-repo init ./${stack.subprojects[0]} --portable`
       );
     }
     throw new Error(
-      `Unsupported repository (${stack.language}) at ${absRepo}: no tsconfig.json, jsconfig.json, vite.config.*, or package.json found. swarm-repo coordinates JavaScript/TypeScript module graphs; use single or native subagents on pure Python, Go, Rust, or static HTML projects.`
+      `Unsupported repository (${stack.language}) at ${absRepo}: no TypeScript/JavaScript config, browser ES module entrypoint, or Python 3 project found. Use single or disjoint-file subagents on pure Go, Rust, or non-module static HTML projects.`
     );
   }
 
@@ -176,7 +189,7 @@ export async function initRepository(
     mcp_server_entry: mcpEntry,
     next_steps: [
       'If swarm_doctor is loaded as an MCP tool in this chat, use the swarm_* MCP tools directly.',
-      'If MCP has not been reloaded yet, run the --tx CLI twins immediately without restarting your editor (npx swarm-repo ticket-slice . "<task>", check . \'{"src/file.ts":"..."}\' --tx wave1, slice . src/file.ts --tx wave1, apply . --tx wave1), or reload your MCP window to activate MCP tools.',
+      'If MCP has not been reloaded yet, run the --tx CLI twins immediately without restarting your editor (npx swarm-repo ticket-slice . "<task>", check . \'{"src/file.ts":"..."}\' --tx wave1, shard . src/map.mjs KEY \'"val"\' --tx wave1, slice . src/file.ts --tx wave1, apply . --tx wave1), or reload your MCP window to activate MCP tools.',
       'Roll back the latest committed wave at any time with swarm_undo or npx swarm-repo undo .',
     ],
   };

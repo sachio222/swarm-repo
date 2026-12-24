@@ -1,4 +1,4 @@
-// Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 `stdio` server for `swarm-repo`.
+// Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 `stdio` server for `swarm-repo` v1.7.0.
 // Supports both newline-delimited JSON-RPC 2.0 (MCP 2024-11-05 / 2025-03-26 standard stdio) and Content-Length framing.
 import path from 'node:path';
 import { RepoEngine, normalizeProjectList, parseDurationMs } from './engine.mjs';
@@ -9,12 +9,18 @@ export const MCP_TOOLS = [
   {
     name: 'swarm_ticket_slice',
     description:
-      'Extracts the 1-hop .d.ts import neighborhood for a multi-file task (~90% smaller than reading every source file on 200+ file repositories) so Wave 1 contract stubs lock in one turn without discovery loops.',
+      'Extracts the 1-hop .d.ts or Python .pyi import neighborhood for a multi-file task (~90% smaller than reading every source file on 200+ file repositories) so Wave 1 contract stubs lock in one turn without discovery loops.',
     inputSchema: {
       type: 'object',
       properties: {
-        repo: { type: 'string', description: 'Repository path containing tsconfig.json (defaults to server working directory).' },
-        ticket: { type: 'string', description: 'Feature or refactor request text; mention known paths or exported symbol names when available.' },
+        repo: {
+          type: 'string',
+          description: 'Repository path (TypeScript, JavaScript/ESM, Vite, Next.js, or Python 3; defaults to server working directory).',
+        },
+        ticket: {
+          type: 'string',
+          description: 'Feature or refactor request text; mention known paths or exported symbol names when available.',
+        },
       },
       required: ['ticket'],
     },
@@ -22,15 +28,22 @@ export const MCP_TOOLS = [
   {
     name: 'swarm_target_slice',
     description:
-      'Builds a minimal 1-hop .d.ts and locked-stub slice for one nanobot target (~4 KB instead of 80+ KB on large repositories), cutting per-worker prompt tokens by up to 95% while keeping neighbor types exact.',
+      'Builds a minimal 1-hop .d.ts/.pyi and locked-stub slice for one nanobot target (~4 KB instead of 80+ KB on large repositories), cutting per-worker prompt tokens by up to 95% while keeping neighbor signatures exact.',
     inputSchema: {
       type: 'object',
       properties: {
         repo: { type: 'string' },
-        targets: { type: 'array', items: { type: 'string' }, description: 'Relative src/... file path(s) assigned to this nanobot.' },
+        targets: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Relative source or test file path(s) assigned to this nanobot.',
+        },
         tx_id: { type: 'string', description: 'Optional RAM transaction ID holding Wave 1 locked stubs.' },
-        stub_overlay: { type: 'object', description: 'Optional map of relative path -> locked TypeScript stub source.' },
-        include_importers: { type: 'boolean', description: 'Include bounded 1-hop reverse callers when modifying an existing file (default true).' },
+        stub_overlay: { type: 'object', description: 'Optional map of relative path -> locked contract stub source.' },
+        include_importers: {
+          type: 'boolean',
+          description: 'Include bounded 1-hop reverse callers when modifying an existing file (default true).',
+        },
       },
       required: ['targets'],
     },
@@ -38,22 +51,83 @@ export const MCP_TOOLS = [
   {
     name: 'swarm_overlay_check',
     description:
-      'Typechecks created or modified TypeScript files in RAM (~30-60 ms) against the entire repository, catching broken downstream callers and cross-agent collisions before anything touches disk or creates git merge conflicts.',
+      'Checks created or modified TypeScript, JavaScript/ESM, or Python files in RAM (~20-60 ms) against the entire repository, catching broken downstream callers and cross-agent collisions before anything touches disk or creates git merge conflicts.',
     inputSchema: {
       type: 'object',
       properties: {
         repo: { type: 'string' },
-        overlay: { type: 'object', description: 'Map of relative file path -> complete proposed content (or null tombstone to delete a file).' },
-        tx_id: { type: 'string', description: 'Optional shared or per-agent RAM transaction ID to accumulate verified files across parallel nanobots.' },
-        expected_version: { type: 'integer', description: 'Optional compare-and-swap (CAS) version guard; fails with SWARM_E_TX_CAS_MISMATCH if tx version moved.' },
+        overlay: {
+          type: 'object',
+          description: 'Map of relative file path -> complete proposed content (or null tombstone to delete a file).',
+        },
+        tx_id: {
+          type: 'string',
+          description: 'Optional shared or per-agent RAM transaction ID to accumulate verified files across parallel nanobots.',
+        },
+        expected_version: {
+          type: 'integer',
+          description: 'Optional compare-and-swap (CAS) version guard; fails with SWARM_E_TX_CAS_MISMATCH if tx version moved.',
+        },
       },
       required: ['overlay'],
     },
   },
   {
+    name: 'swarm_tx_shard',
+    description:
+      'Accumulates lock-free keyed sub-file shards from N parallel coding or research workers into a single shared target file (.ts, .mjs, .js, .json, or .py) in RAM without whole-file collisions, deterministically assembling the module and typechecking downstream callers.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string' },
+        tx_id: {
+          type: 'string',
+          description: 'Shared RAM transaction ID accumulating keyed shards across parallel workers.',
+        },
+        target: {
+          type: 'string',
+          description: "Relative target file path (e.g. 'src/shared/area-urls.mjs').",
+        },
+        shard_key: {
+          type: 'string',
+          description: "Deterministic key for this worker's shard entry (e.g. 'GA').",
+        },
+        value: {
+          description: 'JSON value, string, expression, or null tombstone to store at shard_key.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['object', 'json', 'python-dict', 'barrel'],
+          description: "Optional assembly mode ('object' | 'json' | 'python-dict' | 'barrel'); auto-inferred from target path when omitted.",
+        },
+        export_name: {
+          type: 'string',
+          description: "Optional exported constant or dictionary identifier (e.g. 'AREA_URLS').",
+        },
+        raw_expr: {
+          type: 'boolean',
+          description: 'Treat a string value as a raw code expression rather than a JSON string literal (default false).',
+        },
+        as_const: {
+          type: 'boolean',
+          description: 'Append TypeScript `as const` to assembled object exports (default false).',
+        },
+        check: {
+          type: 'boolean',
+          description: 'Run immediate RAM overlay check after inserting this shard (default true; pass false during high-fanout bursts).',
+        },
+        expected_version: {
+          type: 'integer',
+          description: 'Optional CAS version guard on tx_id.',
+        },
+      },
+      required: ['tx_id', 'target', 'shard_key', 'value'],
+    },
+  },
+  {
     name: 'swarm_impact',
     description:
-      'Traces reverse imports from touched src/ files to select only affected test suites, shortening intermediate repair feedback loops on large test suites.',
+      'Traces reverse imports from touched source files to select only affected test suites, shortening intermediate repair feedback loops on large test suites.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -66,15 +140,32 @@ export const MCP_TOOLS = [
   {
     name: 'swarm_verify_and_apply',
     description:
-      'Runs whole-repository RAM typechecking and parallel Node tests inside a copy-on-write hardlink staging directory, writing one clean working-tree diff only when every test passes.',
+      'Runs whole-repository RAM checking, optional HTTP URL liveness verification, and parallel tests (Vitest, Jest, node:test, pytest, or unittest) inside a copy-on-write hardlink staging directory, writing one clean working-tree diff only when every check passes.',
     inputSchema: {
       type: 'object',
       properties: {
         repo: { type: 'string' },
-        overlay: { type: 'object', description: 'Map of relative file path -> content (merged onto tx_id overlay if tx_id is also set).' },
-        tx_id: { type: 'string', description: 'Optional RAM transaction ID to verify and promote (cleared automatically after a passing apply).' },
-        apply: { type: 'boolean', description: 'Set true to atomically write verified files to the working tree; false runs staging verification only.' },
-        selective: { type: 'boolean', description: 'Set true to run only AST-impacted test suites instead of the full repository suite.' },
+        overlay: {
+          type: 'object',
+          description: 'Map of relative file path -> content (merged onto tx_id overlay if tx_id is also set).',
+        },
+        tx_id: {
+          type: 'string',
+          description: 'Optional RAM transaction ID to verify and promote (cleared automatically after a passing apply).',
+        },
+        apply: {
+          type: 'boolean',
+          description: 'Set true to atomically write verified files to the working tree; false runs staging verification only.',
+        },
+        selective: {
+          type: 'boolean',
+          description: 'Set true to run only AST-impacted test suites instead of the full repository suite.',
+        },
+        verify_urls: {
+          type: 'boolean',
+          description:
+            'Opt-in HTTP HEAD/GET dead-link check across URLs in the overlay before disk promotion (default false; 0 network calls unless true).',
+        },
         projects: {
           type: 'array',
           items: { type: 'string' },
@@ -82,11 +173,20 @@ export const MCP_TOOLS = [
         },
         timeout_ms: {
           type: 'integer',
-          description: 'Optional test suite timeout in milliseconds (defaults to 300000 ms for Vitest/Jest and 180000 ms for node:test).',
+          description: 'Optional test suite timeout in milliseconds (defaults to 300000 ms for Vitest/Jest and 180000 ms for node:test/Python).',
         },
-        allow_dirty: { type: 'boolean', description: 'Set true to allow overwriting target files that already have uncommitted git edits (default false).' },
-        allow_stale: { type: 'boolean', description: 'Set true to allow applying a tx whose base disk files drifted after tx open (default false).' },
-        expected_version: { type: 'integer', description: 'Optional CAS version check on tx_id before promotion.' },
+        allow_dirty: {
+          type: 'boolean',
+          description: 'Set true to allow overwriting target files that already have uncommitted git edits (default false).',
+        },
+        allow_stale: {
+          type: 'boolean',
+          description: 'Set true to allow applying a tx whose base disk files drifted after tx open (default false).',
+        },
+        expected_version: {
+          type: 'integer',
+          description: 'Optional CAS version check on tx_id before promotion.',
+        },
       },
     },
   },
@@ -105,12 +205,12 @@ export const MCP_TOOLS = [
   {
     name: 'swarm_blast_radius',
     description:
-      'Runs a 30 ms RAM typecheck on a refactored contract to discover every broken downstream .ts and .tsx caller automatically so Wave 2 can recruit one migration nanobot per caller without manual repo search.',
+      'Runs a fast RAM check on a refactored contract to discover every broken downstream caller automatically so Wave 2 can recruit one migration nanobot per caller without manual repo search.',
     inputSchema: {
       type: 'object',
       properties: {
         repo: { type: 'string' },
-        overlay: { type: 'object', description: 'Map of relative file path -> refactored TypeScript contract/stub.' },
+        overlay: { type: 'object', description: 'Map of relative file path -> refactored contract/stub.' },
       },
       required: ['overlay'],
     },
@@ -123,14 +223,18 @@ export const MCP_TOOLS = [
       type: 'object',
       properties: {
         repo: { type: 'string' },
-        tx_ids: { type: 'array', items: { type: 'string' }, description: 'Transaction IDs to compose; omit to compose all active sessions.' },
+        tx_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Transaction IDs to compose; omit to compose all active sessions.',
+        },
       },
     },
   },
   {
     name: 'swarm_doctor',
     description:
-      'Runs a <200 ms zero-token preflight check on a repository (Node runtime, tsconfig JSONC/extends/paths/jsx, baseline TypeScript errors, auto-detected Vitest/Jest/node:test runner, and same-filesystem hardlink staging) before starting a wave.',
+      'Runs a <200 ms zero-token preflight check on a repository (Node/Python runtime, tsconfig or zero-config ESM/Vite/Python module graph, baseline errors, auto-detected Vitest/Jest/node:test/pytest/unittest runner, and same-filesystem hardlink staging) before starting a wave.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -181,7 +285,7 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
         result: {
           protocolVersion: params?.protocolVersion || PROTOCOL_VERSION,
           capabilities: { tools: {} },
-          serverInfo: { name: 'swarm-repo', version: '1.6.8' },
+          serverInfo: { name: 'swarm-repo', version: '1.7.0' },
         },
       };
     }
@@ -220,6 +324,20 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
         } else {
           out = await eng.checkOverlay(args.overlay || {});
         }
+      } else if (tname === 'swarm_tx_shard') {
+        out = await eng.txShard(String(args.tx_id), {
+          target: String(args.target),
+          shardKey: String(args.shard_key),
+          value: args.value,
+          options: {
+            mode: args.mode || undefined,
+            exportName: args.export_name || undefined,
+            rawExpr: Boolean(args.raw_expr),
+            asConst: Boolean(args.as_const),
+          },
+          check: args.check !== false,
+          expectedVersion: args.expected_version ?? null,
+        });
       } else if (tname === 'swarm_impact') {
         let ov = args.overlay || {};
         if (args.tx_id) {
@@ -231,11 +349,13 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
         const txId = args.tx_id ? String(args.tx_id) : null;
         const timeoutMs = parseDurationMs(args.timeout_ms ?? null);
         const projects = normalizeProjectList(args.projects ?? null);
+        const verifyUrls = Boolean(args.verify_urls);
         if (args.apply) {
           out = await eng.applyVerified(args.overlay || {}, {
             txId,
             expectedVersion: args.expected_version ?? null,
             selective: Boolean(args.selective),
+            verifyUrls,
             timeoutMs,
             projects,
             allowDirty: Boolean(args.allow_dirty),
@@ -257,6 +377,7 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
               ov = { ...(tx.overlay || {}), ...ov };
               out = await eng.verifyInStaging(ov, {
                 selective: Boolean(args.selective),
+                verifyUrls,
                 timeoutMs,
                 projects,
               });
@@ -264,6 +385,7 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
           } else {
             out = await eng.verifyInStaging(ov, {
               selective: Boolean(args.selective),
+              verifyUrls,
               timeoutMs,
               projects,
             });

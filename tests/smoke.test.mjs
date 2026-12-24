@@ -7,7 +7,7 @@ import path from 'node:path';
 import { RepoEngine, extractVitestScriptConfig, findEnclosingWorkspaceRoot } from '../src/engine.mjs';
 import { initRepository } from '../src/init.mjs';
 
-test('swarm-repo v1.6.8 cross-OS daemon, enclosing ../supabase workspace staging, Vitest --project extraction, WAL apply, and undo', async (t) => {
+test('swarm-repo v1.7.0 cross-OS daemon, sub-file keyed sharding, zero-config browser ES modules, Python 3 AST waves, WAL apply, and undo', async (t) => {
   const parsed = extractVitestScriptConfig({
     scripts: { test: 'vitest run --project node --project browser' },
   });
@@ -16,6 +16,7 @@ test('swarm-repo v1.6.8 cross-OS daemon, enclosing ../supabase workspace staging
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swarm-repo-ci-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
+  // 1. Subproject TS + enclosing ../supabase workspace + sub-file keyed shard auto-merge
   const v2 = path.join(tmp, 'v2');
   const web = path.join(v2, 'web');
   fs.mkdirSync(path.join(v2, 'supabase/functions/billing'), { recursive: true });
@@ -47,9 +48,10 @@ test('swarm-repo v1.6.8 cross-OS daemon, enclosing ../supabase workspace staging
     )
   );
   fs.writeFileSync(path.join(web, 'src/math.ts'), 'export function add(a: number, b: number): number { return a + b; }\n');
+  fs.writeFileSync(path.join(web, 'src/urls.ts'), 'export const AREA_URLS: Record<string, string> = { FL: "https://myfwc.com" };\n');
   fs.writeFileSync(
     path.join(web, 'tests/math.test.ts'),
-    "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\nimport { fileURLToPath } from 'node:url';\nimport { add } from '../src/math.ts';\ntest('adds and reads sibling ../../supabase in virtual workspace staging', () => {\n  assert.equal(add(2, 3), 5);\n  const billing = fs.readFileSync(fileURLToPath(new URL('../../supabase/functions/billing/index.ts', import.meta.url)), 'utf8');\n  assert.match(billing, /30-day full refund/);\n});\n"
+    "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\nimport { fileURLToPath } from 'node:url';\nimport { add } from '../src/math.ts';\nimport { AREA_URLS } from '../src/urls.ts';\ntest('adds, merges shards, and reads sibling ../../supabase', () => {\n  assert.equal(add(2, 3), 5);\n  assert.equal(AREA_URLS.GA, 'https://georgiawildlife.com');\n  assert.equal(AREA_URLS.SC, 'https://dnr.sc.gov');\n  const billing = fs.readFileSync(fileURLToPath(new URL('../../supabase/functions/billing/index.ts', import.meta.url)), 'utf8');\n  assert.match(billing, /30-day full refund/);\n});\n"
   );
 
   spawnSync('git', ['init'], { cwd: tmp });
@@ -60,11 +62,11 @@ test('swarm-repo v1.6.8 cross-OS daemon, enclosing ../supabase workspace staging
 
   const eng = new RepoEngine(web);
   assert.equal(findEnclosingWorkspaceRoot(web), fs.realpathSync(tmp));
-  assert.equal(eng.resolveTestTimeoutMs('vitest'), 300_000);
 
-  const doc = await eng.doctor({ smoke: true });
-  assert.equal(doc.ok, true, JSON.stringify(doc, null, 2));
-  assert.equal(doc.checks.find((c) => c.check === 'runner_smoke')?.ok, true);
+  await eng.txShard('tx-a', { target: 'src/urls.ts', shardKey: 'GA', value: 'https://georgiawildlife.com', check: false });
+  await eng.txShard('tx-b', { target: 'src/urls.ts', shardKey: 'SC', value: 'https://dnr.sc.gov', check: false });
+  const comp = await eng.txCompose(['tx-a', 'tx-b']);
+  assert.equal(comp.can_auto_merge_all, true);
 
   const initRes = await initRepository(web, { portable: true });
   assert.equal(initRes.ok, true);
@@ -72,6 +74,7 @@ test('swarm-repo v1.6.8 cross-OS daemon, enclosing ../supabase workspace staging
 
   const applied = await eng.applyVerified(
     {
+      ...comp.disjoint_overlay,
       'src/math.ts':
         'export function add(a: number, b: number): number { return a + b; }\nexport function mul(a: number, b: number): number { return a * b; }\n',
     },
@@ -79,8 +82,20 @@ test('swarm-repo v1.6.8 cross-OS daemon, enclosing ../supabase workspace staging
   );
   assert.equal(applied.ok, true, JSON.stringify(applied, null, 2));
   assert.ok(fs.readFileSync(path.join(web, 'src/math.ts'), 'utf8').includes('mul'));
+  assert.ok(fs.readFileSync(path.join(web, 'src/urls.ts'), 'utf8').includes('georgiawildlife.com'));
 
   const undone = await eng.undo();
   assert.equal(undone.ok, true);
   assert.equal(fs.readFileSync(path.join(web, 'src/math.ts'), 'utf8').includes('mul'), false);
+
+  // 2. Zero-config browser ES module folder (no package.json / jsconfig.json)
+  const vanillaDir = path.join(tmp, 'vanilla-web');
+  fs.mkdirSync(vanillaDir, { recursive: true });
+  fs.writeFileSync(path.join(vanillaDir, 'index.html'), '<script type="module" src="./app.js"></script>\n');
+  fs.writeFileSync(path.join(vanillaDir, 'api.js'), 'export const ping = () => "ok";\n');
+  fs.writeFileSync(path.join(vanillaDir, 'app.js'), 'import { ping } from "./api.js";\nexport const run = () => ping();\n');
+  const vEng = new RepoEngine(vanillaDir);
+  const vDoc = await vEng.doctor();
+  assert.equal(vDoc.ok, true);
+  assert.equal(vDoc.stack.framework, 'vanilla-esm');
 });

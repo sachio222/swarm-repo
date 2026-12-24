@@ -1,7 +1,7 @@
 {
   "name": "swarm-repo",
-  "version": "1.6.8",
-  "description": "Zero-worktree parallel TypeScript, JavaScript/JSX, Vite, and Next.js nanobot engine: resident AST daemon, 1-hop prompt slicing, RAM overlay & blast-radius checker, crash-atomic WAL, MCP server, and 3-wave runner.",
+  "version": "1.7.0",
+  "description": "Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js, and Python nanobot engine: resident AST daemon, 1-hop prompt slicing, sub-file keyed shard map-reduce, RAM overlay & blast-radius checker, crash-atomic WAL, MCP server, and 3-wave runner.",
   "license": "MIT",
   "author": "Jake Krajewski",
   "homepage": "https://swarm-repo.com",
@@ -16,6 +16,11 @@
     "mcp",
     "multi-agent",
     "typescript",
+    "javascript",
+    "esm",
+    "python",
+    "pytest",
+    "map-reduce",
     "vite",
     "nextjs",
     "react",
@@ -36,6 +41,8 @@
     "./mcp": "./src/mcp.mjs",
     "./init": "./src/init.mjs",
     "./adapters": "./src/adapters.mjs",
+    "./python-adapter": "./src/python_adapter.mjs",
+    "./shards": "./src/shards.mjs",
     "./contracts": "./src/contracts.mjs",
     "./observability": "./src/observability.mjs"
   },
@@ -43,7 +50,8 @@
     "bin/**",
     "src/**",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md"
   ],
   "engines": {
     "node": ">=20.10.0"

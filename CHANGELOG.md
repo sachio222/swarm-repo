@@ -1,0 +1,43 @@
+# Release Notes (`swarm-repo`)
+
+Every published release of `swarm-repo` (and its synchronized mirror `nanite-swarm`), newest first.
+
+## v1.7.0 (2026-12-24)
+
+- **Sub-file keyed shard map-reduce (`swarm_tx_shard`, `shard`, `map`):** Parallel coding or research workers can now write keyed entries into one shared target file (`.ts`, `.mjs`, `.js`, `.json`, or `.py` URL maps, route tables, barrel exports, and locale dictionaries) in shared memory without whole-file collisions. Concurrent `tx_id` sessions touching disjoint shard keys on the same file auto-merge cleanly via `txCompose`.
+- **Zero-config browser ES module folders (`vanilla-esm`):** Automatically detects folders and `web/` subprojects containing `index.html` and modular `.js` or `.mjs` ES modules (`import` / `export`) even when `package.json`, `jsconfig.json`, and `tsconfig.json` are absent, validating syntax, imports, and named exports in memory with zero config files written to disk.
+- **Native Python 3 adapter (`python`):** Zero-pip stdlib `ast` `.pyi` 1-hop signature slicing, ~40 ms in-memory syntax, local module import, exported symbol, and call-arity blast-radius checks, virtual `.venv` symlinked `pytest` and `unittest` copy-on-write staging, and crash-atomic WAL `apply` and `undo`.
+- **Opt-in dead-link verification and grounded `map` (`--verify-urls`, `map --search`):** Optional HTTP `HEAD`/`GET` URL status verification in staging catches broken `404` links before disk promotion, and opt-in `--search` enables Gemini or OpenAI web search grounding on headless `map` and `run` commands while keeping default MCP mode 100% local (`0` cloud calls).
+
+## v1.6.8 (2026-12-24)
+
+- **Multi-project Vitest `--project` auto-detection:** Parses `package.json` `scripts.test` (including 1-level delegated `npm`, `pnpm`, `yarn`, and `bun` sub-scripts) to forward `--project` and structural Vitest flags automatically, and avoids forcing `CI=1` locally so multi-core Macs are not throttled by CI worker caps.
+- **300s default suite budgets and 64 MiB buffers:** Raises default staging timeouts from `45 s` to `300 s` (`vitest` / `jest`) and `180 s` (`node:test`), adds `--test-timeout`, adds `--selective` on `apply`, and raises `spawnSync` `maxBuffer` to `64 MiB`.
+- **Virtual parent-workspace sibling staging:** Mirrors enclosing workspace siblings (`../supabase`, `../fixtures`, `../scripts`, `../../web`) via `O(1)` symlinks (`junction` on Windows) with a root `.git` marker for Vite `searchForWorkspaceRoot`, and strips `git rev-parse --show-prefix` in subproject dirty-worktree checks.
+
+## v1.6.7 (2026-12-23)
+
+- **Split test `tsconfig` and Vitest globals:** Automatically merges `tests/tsconfig.json` (`vitest/globals`) and `vitest.config.*` (`globals: true`) during test overlay checks and relaxes `isolatedDeclarations` inside test files.
+- **New-test target slicing and inline CLI payloads:** Infers subject source modules when slicing brand-new test targets, surfaces sibling test import headers, supports inline JSON and inline ticket text on CLI commands, and handles subcommand `--help`.
+
+## v1.6.6 (2026-12-23)
+
+- **Native Windows (`win32`) support:** Adds Windows named pipes (`\\.\pipe\swarm-repo-v15-*`), `os.tmpdir()` daemon lock metadata, `'junction'` staging links, and `file://` ESM loader URLs, verified across Ubuntu, macOS, and Windows GitHub Actions CI.
+
+## v1.6.5 (2026-12-23)
+
+- **15-repository open-source gauntlet hardening:** Adds TypeScript 7 (`tsgo`) bundled-compiler fallback, busy-daemon `.pid` liveness guards, unindexed `"include": ["src"]` test failure attribution, CommonJS `require()` link verification, `.env.example` staging seeds, and `doctor --smoke`.
+
+## v1.6.3 - v1.6.4 (2026-12-23)
+
+- **Node `>= 20.10.0` compatibility:** Lowers the Node runtime floor from `22.6.0` to `20.10.0` via automatic `module.register` TypeScript transpilation on Node 20 while preserving zero-thread `module.registerHooks` on Node `22.15+` and `24+`.
+- **Deep N-hop failure attribution:** Expands `suspect_src_files` in staging verification to full cycle-safe transitive import closures and distinguishes newly created tests from modified existing tests.
+
+## v1.6.0 - v1.6.2 (2026-12-22 - 2026-12-23)
+
+- **Crash-atomic WAL and 20 ms `undo`:** Introduces the Two-Phase Write-Ahead Rollback Journal (`commitOverlayWithWal`), post-commit hash-checked `undo`, durable `txstore.json` sessions with `expected_version` compare-and-swap (CAS), path/symlink sandboxing, dirty-worktree and stale-base refusal, and a `2 MiB` rotating JSONL flight recorder.
+- **Zero-context multi-IDE onboarding:** `init --portable` merges team-safe MCP configs across `.mcp.json`, `.cursor/mcp.json`, and `.vscode/mcp.json` alongside `.agents/skills/` with a zero-restart `--tx` CLI fallback.
+
+## v1.3.0 - v1.5.0 (2026-12-22)
+
+- **Vite zero-`tsconfig` `.js`/`.jsx` and Next.js `.tsx` + `@/*`:** Synthesizes in-memory `allowJs` graphs for config-free Vite apps, parses `vite.config` aliases and `tsconfig.app.json` references, discovers unlisted broken callers via `blast-radius`, merges concurrent sessions via `txCompose`, and adds `doctor` preflight diagnostics.

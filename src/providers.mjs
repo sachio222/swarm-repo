@@ -1,9 +1,10 @@
-// Zero-dependency structured-output LLM transport for `swarm-repo run` (v1.6).
+// Zero-dependency structured-output LLM transport for `swarm-repo run` & `nanite-swarm map` (v1.7.0).
 // Includes:
 //   - Header-only API authentication (`x-goog-api-key` & `Authorization`; zero secrets in URL query strings)
 //   - Per-call `AbortController` wall-clock timeout (`SWARM_E_PROVIDER_TIMEOUT`)
 //   - Exponential backoff with full jitter + `Retry-After` header support on HTTP 408/429/500/502/503/504/529 & socket resets
-//   - Explicit `MAX_TOKENS` / `length` truncation detection (`SWARM_E_OUTPUT_TRUNCATED`) & BOM/Markdown-fence stripping
+//   - Explicit `MAX_TOKENS` / `length` truncation detection (`SWARM_E_OUTPUT_TRUNCATED`) & BOM/Markdown-fence/grounded-prose stripping
+//   - Opt-in live web search grounding (`search: true`) across Gemini (`googleSearch`), OpenAI (`/responses` `web_search_preview` with fallback), and Custom endpoints
 import fs from 'node:fs';
 import path from 'node:path';
 import { SWARM_ERROR_CODES, SwarmContractError } from './contracts.mjs';
@@ -25,7 +26,7 @@ export function loadDotEnvFiles(dirs = []) {
         if (eq <= 0) continue;
         const k = line.slice(0, eq).trim();
         let v = line.slice(eq + 1).trim();
-        if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.startsWith("'"))) {
+        if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
           v = v.slice(1, -1);
         }
         if (!(k in process.env) && !(k in loaded)) loaded[k] = v;
@@ -41,6 +42,7 @@ export function resolveProviderConfig({ provider = null, model = null, repoRoot 
 
   const customUrl = getVar('SWARM_REPO_API_URL');
   const geminiKey = getVar('GEMINI_API_KEY') || getVar('GOOGLE_API_KEY');
+  const geminiBase = (getVar('GEMINI_BASE_URL') || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
   const openaiKey = getVar('OPENAI_API_KEY');
   const openaiBase = (getVar('OPENAI_BASE_URL') || 'https://api.openai.com/v1').replace(/\/+$/, '');
   const timeoutMs = Number(getVar('SWARM_REPO_HTTP_TIMEOUT_MS') || 90_000);
@@ -85,6 +87,7 @@ export function resolveProviderConfig({ provider = null, model = null, repoRoot 
     provider: chosen,
     model: chosenModel,
     geminiKey,
+    geminiBase,
     openaiKey,
     openaiBase,
     customUrl,
@@ -134,6 +137,96 @@ function isTransientNetworkError(err) {
   );
 }
 
+function findBalancedJsonObjectEnd(text, startIdx) {
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = startIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function tryExtractEmbeddedJson(text) {
+  if (!text) return { ok: false, value: null };
+
+  // 1. Extract fenced ```json ... ``` or ``` ... ``` blocks embedded inside grounded prose.
+  //    Try explicit `json`-tagged fences first, then untagged fences; handle both multiple blocks
+  //    in prose (nearest closing fence) and triple-backticks inside JSON strings (furthest closing fence).
+  const openMatches = [];
+  const openFenceRe = /```(json)?[ \t]*\r?\n?/gi;
+  let m;
+  while ((m = openFenceRe.exec(text)) !== null) {
+    openMatches.push({
+      isJson: Boolean(m[1]),
+      fenceIndex: m.index,
+      contentStart: m.index + m[0].length,
+    });
+  }
+  const orderedOpens = [
+    ...openMatches.filter((x) => x.isJson),
+    ...openMatches.filter((x) => !x.isJson),
+  ];
+
+  for (const open of orderedOpens) {
+    const closePositions = [];
+    let searchFrom = open.contentStart;
+    while (true) {
+      const closeIdx = text.indexOf('```', searchFrom);
+      if (closeIdx === -1) break;
+      closePositions.push(closeIdx);
+      searchFrom = closeIdx + 3;
+    }
+    if (closePositions.length === 0) continue;
+
+    // Try nearest closing fence first, then backward from furthest closing fence
+    const candidateEnds = [closePositions[0]];
+    for (let i = closePositions.length - 1; i >= 1; i--) {
+      candidateEnds.push(closePositions[i]);
+    }
+    for (const endPos of candidateEnds) {
+      const inner = text.slice(open.contentStart, endPos).trim();
+      if (!inner) continue;
+      try {
+        return { ok: true, value: JSON.parse(inner) };
+      } catch {}
+    }
+  }
+
+  // 2. Extract string-aware balanced top-level `{ ... }` JSON object if grounded prose precedes unfenced JSON.
+  //    (Scanning `{ ... }` objects avoids falsely matching inline numeric citations like `[1]` in prose.)
+  let idx = text.indexOf('{');
+  while (idx !== -1) {
+    const endIdx = findBalancedJsonObjectEnd(text, idx);
+    if (endIdx > idx) {
+      const slice = text.slice(idx, endIdx + 1);
+      try {
+        const parsed = JSON.parse(slice);
+        if (parsed && typeof parsed === 'object') {
+          return { ok: true, value: parsed };
+        }
+      } catch {}
+    }
+    idx = text.indexOf('{', idx + 1);
+  }
+
+  return { ok: false, value: null };
+}
+
 export function sanitizeAndParseModelJson(rawText, { finishReason = null, refusal = null, role = 'worker' } = {}) {
   if (refusal) {
     throw new SwarmContractError(
@@ -159,15 +252,18 @@ export function sanitizeAndParseModelJson(rawText, { finishReason = null, refusa
     );
   }
 
-  let cleaned = String(rawText || '')
+  const trimmedRaw = String(rawText || '')
     .replace(/^\uFEFF/, '')
     .trim();
+  let cleaned = trimmedRaw;
   const fenceMatch = cleaned.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
   if (fenceMatch) cleaned = fenceMatch[1].trim();
 
   try {
     return JSON.parse(cleaned || '{}');
   } catch (err) {
+    const extracted = tryExtractEmbeddedJson(trimmedRaw);
+    if (extracted.ok) return extracted.value;
     throw new SwarmContractError(
       SWARM_ERROR_CODES.OUTPUT_PARSE,
       `Invalid JSON returned by model for '${role}': ${err.message}`,
@@ -251,8 +347,115 @@ export async function fetchWithRetryAndTimeout(
   }
 }
 
-export async function callStructuredModel(cfg, { role, prompt, schema }) {
+function extractGeminiGroundingSources(cand0) {
+  const seen = new Set();
+  const sources = [];
+  const chunks = cand0?.groundingMetadata?.groundingChunks;
+  if (Array.isArray(chunks)) {
+    for (const chunk of chunks) {
+      const uri = chunk?.web?.uri || chunk?.retrievedContext?.uri;
+      if (typeof uri === 'string' && uri.trim() && !seen.has(uri.trim())) {
+        const cleanUri = uri.trim();
+        seen.add(cleanUri);
+        sources.push(cleanUri);
+      }
+    }
+  }
+  return sources;
+}
+
+function extractOpenAiResponsesResult(payload) {
+  const seenUrls = new Set();
+  const sources = [];
+  const addUrl = (u) => {
+    if (typeof u === 'string' && u.trim() && !seenUrls.has(u.trim())) {
+      const cleanUrl = u.trim();
+      seenUrls.add(cleanUrl);
+      sources.push(cleanUrl);
+    }
+  };
+
+  if (Array.isArray(payload?.sources)) {
+    for (const s of payload.sources) addUrl(typeof s === 'string' ? s : s?.url || s?.uri);
+  }
+  if (Array.isArray(payload?.annotations)) {
+    for (const a of payload.annotations) addUrl(a?.url || a?.url_citation?.url || a?.uri);
+  }
+
+  const textChunks = [];
+  let refusal = payload?.refusal || null;
+
+  if (Array.isArray(payload?.output)) {
+    for (const item of payload.output) {
+      if (!item || typeof item !== 'object') continue;
+      if (Array.isArray(item?.action?.sources)) {
+        for (const s of item.action.sources) addUrl(typeof s === 'string' ? s : s?.url || s?.uri);
+      }
+      if (Array.isArray(item?.annotations)) {
+        for (const a of item.annotations) addUrl(a?.url || a?.url_citation?.url || a?.uri);
+      }
+      if (typeof item.text === 'string' && item.text) {
+        textChunks.push(item.text);
+      }
+      if (Array.isArray(item.content)) {
+        for (const block of item.content) {
+          if (!block || typeof block !== 'object') continue;
+          if (block.type === 'refusal' && block.refusal && !refusal) {
+            refusal = block.refusal;
+          }
+          if (typeof block.text === 'string' && block.text) {
+            textChunks.push(block.text);
+          }
+          if (Array.isArray(block.annotations)) {
+            for (const a of block.annotations) {
+              addUrl(a?.url || a?.url_citation?.url || a?.uri);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const rawText =
+    typeof payload?.output_text === 'string' && payload.output_text.trim().length > 0
+      ? payload.output_text
+      : textChunks.join('') || '{}';
+
+  let finishReason = payload?.finish_reason || null;
+  if (!finishReason && payload?.status === 'incomplete') {
+    const incReason = payload?.incomplete_details?.reason;
+    if (incReason === 'max_output_tokens') finishReason = 'MAX_TOKENS';
+    else if (incReason === 'content_filter') finishReason = 'CONTENT_FILTER';
+    else if (incReason) finishReason = String(incReason);
+  }
+
+  return { rawText, sources, finishReason, refusal };
+}
+
+function extractOpenAiChatSources(choice0, payload) {
+  const seen = new Set();
+  const sources = [];
+  const addUrl = (u) => {
+    if (typeof u === 'string' && u.trim() && !seen.has(u.trim())) {
+      const cleanUrl = u.trim();
+      seen.add(cleanUrl);
+      sources.push(cleanUrl);
+    }
+  };
+  if (Array.isArray(choice0?.message?.annotations)) {
+    for (const a of choice0.message.annotations) {
+      addUrl(a?.url_citation?.url || a?.url || a?.uri);
+    }
+  }
+  if (Array.isArray(payload?.citations)) {
+    for (const c of payload.citations) addUrl(typeof c === 'string' ? c : c?.url || c?.uri);
+  }
+  return sources;
+}
+
+export async function callStructuredModel(cfg, { role, prompt, schema, search = false } = {}) {
   const tStart = performance.now();
+  const useSearch = search === true;
   const retryOpts = {
     timeoutMs: cfg.timeoutMs ?? 90_000,
     maxRetries: cfg.maxRetries ?? 3,
@@ -262,12 +465,15 @@ export async function callStructuredModel(cfg, { role, prompt, schema }) {
   };
 
   if (cfg.provider === 'custom' || cfg.customUrl) {
+    const reqBody = useSearch
+      ? { model: cfg.model, role, prompt, schema, search: true }
+      : { model: cfg.model, role, prompt, schema };
     const res = await fetchWithRetryAndTimeout(
       cfg.customUrl,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: cfg.model, role, prompt, schema }),
+        body: JSON.stringify(reqBody),
       },
       retryOpts
     );
@@ -280,7 +486,7 @@ export async function callStructuredModel(cfg, { role, prompt, schema }) {
             role,
           })
         : payload.data;
-    return {
+    const out = {
       data,
       usage: {
         uncached_input_tokens: Number(payload.usage?.uncached_input_tokens || 0),
@@ -289,35 +495,109 @@ export async function callStructuredModel(cfg, { role, prompt, schema }) {
       },
       elapsed_s: Math.round(performance.now() - tStart) / 1000,
     };
+    if (useSearch) {
+      out.sources = Array.isArray(payload.sources) ? payload.sources : [];
+    }
+    return out;
   }
 
   if (cfg.provider === 'gemini') {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cfg.model)}:generateContent`;
-    const res = await fetchWithRetryAndTimeout(
-      url,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': cfg.geminiKey,
+    const geminiBase = (
+      cfg.geminiBase ||
+      process.env.GEMINI_BASE_URL ||
+      'https://generativelanguage.googleapis.com/v1beta'
+    ).replace(/\/+$/, '');
+    const url = `${geminiBase}/models/${encodeURIComponent(cfg.model)}:generateContent`;
+    const headers = {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': cfg.geminiKey,
+    };
+    const systemInstruction = {
+      parts: [{ text: 'You are a single-turn compiler nanobot. Return valid JSON matching the schema.' }],
+    };
+
+    const postGemini = (bodyObj) =>
+      fetchWithRetryAndTimeout(
+        url,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(bodyObj),
         },
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: 'You are a single-turn compiler nanobot. Return valid JSON matching the schema.' }],
-          },
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        retryOpts
+      );
+
+    let res;
+    if (!useSearch) {
+      res = await postGemini({
+        systemInstruction,
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+          responseSchema: schema,
+        },
+      });
+    } else {
+      const groundedPrompt = `${prompt}\n\nReturn ONLY raw valid JSON matching this JSON Schema (no markdown commentary):\n${JSON.stringify(schema ?? {})}`;
+      const sendGroundedWithoutResponseSchema = () =>
+        postGemini({
+          systemInstruction,
+          contents: [{ role: 'user', parts: [{ text: groundedPrompt }] }],
+          tools: [{ googleSearch: {} }],
           generationConfig: {
             temperature: 0.1,
-            responseMimeType: 'application/json',
-            responseSchema: schema,
           },
-        }),
-      },
-      retryOpts
-    );
+        });
+
+      const attemptGrounded = async () => {
+        if (cfg.geminiSearchResponseSchema) {
+          try {
+            return await postGemini({
+              systemInstruction,
+              contents: [{ role: 'user', parts: [{ text: prompt }] }],
+              tools: [{ googleSearch: {} }],
+              generationConfig: {
+                temperature: 0.1,
+                responseMimeType: 'application/json',
+                responseSchema: schema,
+              },
+            });
+          } catch (err) {
+            if (err?.error_code === SWARM_ERROR_CODES.PROVIDER_HTTP && err?.details?.status === 400) {
+              return await sendGroundedWithoutResponseSchema();
+            }
+            throw err;
+          }
+        }
+        return await sendGroundedWithoutResponseSchema();
+      };
+
+      try {
+        res = await attemptGrounded();
+      } catch (err) {
+        if (err?.error_code === SWARM_ERROR_CODES.PROVIDER_HTTP && err?.details?.status === 400) {
+          res = await postGemini({
+            systemInstruction,
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: {
+              temperature: 0.1,
+              responseMimeType: 'application/json',
+              responseSchema: schema,
+            },
+          });
+        } else {
+          throw err;
+        }
+      }
+    }
+
     const payload = await res.json();
     const cand0 = payload.candidates?.[0];
-    const rawText = cand0?.content?.parts?.map((p) => p.text || '').join('') || '{}';
+    const parts = Array.isArray(cand0?.content?.parts) ? cand0.content.parts : [];
+    const nonThoughtParts = parts.filter((p) => !p?.thought);
+    const activeParts = nonThoughtParts.length > 0 ? nonThoughtParts : parts;
+    const rawText = activeParts.map((p) => p?.text || '').join('') || '{}';
     const parsedData = sanitizeAndParseModelJson(rawText, {
       finishReason: cand0?.finishReason,
       role,
@@ -327,22 +607,86 @@ export async function callStructuredModel(cfg, { role, prompt, schema }) {
     const totalPrompt = Number(um.promptTokenCount || 0);
     const uncached = Math.max(0, totalPrompt - cached);
     const outTok = Number(um.candidatesTokenCount || 0) + Number(um.thoughtsTokenCount || 0);
-    return {
+    const out = {
       data: parsedData,
       usage: { uncached_input_tokens: uncached, cache_read_tokens: cached, output_tokens: outTok },
       elapsed_s: Math.round(performance.now() - tStart) / 1000,
     };
+    if (useSearch) {
+      out.sources = extractGeminiGroundingSources(cand0);
+    }
+    return out;
   }
 
   if (cfg.provider === 'openai') {
+    const openaiBase = (cfg.openaiBase || process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(
+      /\/+$/,
+      ''
+    );
+    const strictSchema = toOpenAiStrictSchema(schema);
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${cfg.openaiKey}`,
+    };
+
+    if (useSearch) {
+      try {
+        const res = await fetchWithRetryAndTimeout(
+          `${openaiBase}/responses`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model: cfg.model,
+              instructions: 'You are a single-turn compiler nanobot. Return JSON matching the schema.',
+              input: prompt,
+              tools: [{ type: 'web_search_preview' }],
+              text: {
+                format: {
+                  type: 'json_schema',
+                  name: 'swarm_wave_output',
+                  strict: true,
+                  schema: strictSchema,
+                },
+              },
+            }),
+          },
+          retryOpts
+        );
+        const payload = await res.json();
+        const { rawText, sources, finishReason, refusal } = extractOpenAiResponsesResult(payload);
+        const parsedData = sanitizeAndParseModelJson(rawText, {
+          finishReason,
+          refusal,
+          role,
+        });
+        const u = payload.usage || {};
+        const cached = Number(
+          u.input_tokens_details?.cached_tokens ?? u.prompt_tokens_details?.cached_tokens ?? 0
+        );
+        const totalIn = Number(u.input_tokens ?? u.prompt_tokens ?? 0);
+        const uncached = Math.max(0, totalIn - cached);
+        const outTok = Number(u.output_tokens ?? u.completion_tokens ?? 0);
+        return {
+          data: parsedData,
+          usage: { uncached_input_tokens: uncached, cache_read_tokens: cached, output_tokens: outTok },
+          elapsed_s: Math.round(performance.now() - tStart) / 1000,
+          sources,
+        };
+      } catch (err) {
+        const status = err?.details?.status;
+        const canFallback =
+          err?.error_code === SWARM_ERROR_CODES.PROVIDER_HTTP &&
+          (status === 400 || status === 404 || status === 405 || status === 501);
+        if (!canFallback) throw err;
+      }
+    }
+
     const res = await fetchWithRetryAndTimeout(
-      `${cfg.openaiBase}/chat/completions`,
+      `${openaiBase}/chat/completions`,
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${cfg.openaiKey}`,
-        },
+        headers,
         body: JSON.stringify({
           model: cfg.model,
           messages: [
@@ -354,7 +698,7 @@ export async function callStructuredModel(cfg, { role, prompt, schema }) {
             json_schema: {
               name: 'swarm_wave_output',
               strict: true,
-              schema: toOpenAiStrictSchema(schema),
+              schema: strictSchema,
             },
           },
         }),
@@ -373,11 +717,15 @@ export async function callStructuredModel(cfg, { role, prompt, schema }) {
     const cached = Number(u.prompt_tokens_details?.cached_tokens || 0);
     const uncached = Math.max(0, Number(u.prompt_tokens || 0) - cached);
     const outTok = Number(u.completion_tokens || 0);
-    return {
+    const out = {
       data: parsedData,
       usage: { uncached_input_tokens: uncached, cache_read_tokens: cached, output_tokens: outTok },
       elapsed_s: Math.round(performance.now() - tStart) / 1000,
     };
+    if (useSearch) {
+      out.sources = extractOpenAiChatSources(choice0, payload);
+    }
+    return out;
   }
 
   throw new Error(`Unsupported provider: ${cfg.provider}`);

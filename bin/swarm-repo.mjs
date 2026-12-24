@@ -1,54 +1,62 @@
 #!/usr/bin/env node
-// `swarm-repo` v1.4 - Zero-worktree parallel TypeScript/TSX nanobot CLI & MCP server (zero Python required).
+// `swarm-repo` v1.7.0 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot CLI & MCP server.
 import fs from 'node:fs';
 import path from 'node:path';
 import { RepoEngine, normalizeProjectList, parseDurationMs } from '../src/engine.mjs';
 import { initRepository } from '../src/init.mjs';
 import { startMcpStdioServer } from '../src/mcp.mjs';
-import { runNanobotWaves } from '../src/runner.mjs';
+import { runNanobotWaves, runShardedMap } from '../src/runner.mjs';
 
-const HELP_TEXT = `swarm-repo v1.6.8 - Zero-worktree parallel TypeScript, JSX, Vite & Next.js nanobot engine
+const HELP_TEXT = `swarm-repo v1.7.0 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot engine
 
 Commands:
   swarm-repo doctor [repo] [--smoke] [--project NAME] [--test-timeout SEC] [--json]
-      Verifies Node runtime, tsconfig JSONC/extends/paths/jsx, baseline TypeScript health, auto-detected
-      Vitest/Jest/node:test runner (including package.json --project flags & virtual workspace root) in <200 ms.
+      Verifies Node/Python runtime, tsconfig or zero-config ESM/Vite/Python graph, baseline health, and
+      auto-detected Vitest/Jest/node:test/pytest/unittest runner in <200 ms before spending model tokens.
 
   swarm-repo init [repo] [--portable] [--cursor] [--vscode] [--no-mcp]
-      Warms the RAM TypeScript/TSX daemon and installs .agents/skills/swarm-repo/SKILL.md + portable .mcp.json
-      so coding agents run parallel waves in memory instead of spawning git worktrees.
+      Warms the RAM AST daemon and installs .agents/skills/swarm-repo/SKILL.md + portable .mcp.json
+      so coding agents run parallel waves and keyed shards in memory instead of spawning git worktrees.
 
-  swarm-repo run <prompt-or-file.md> [--repo .] [--provider gemini|openai] [--model NAME] [--dry-run] [--json-out FILE]
-      Locks .d.ts stubs in RAM, auto-recruits migration nanobots for any broken downstream .ts/.tsx
-      callers, cuts subagent tool-schema input tokens 4-5x via structured JSON calls, and writes one green diff.
+  swarm-repo run <prompt-or-file.md> [--repo .] [--provider gemini|openai] [--model NAME] [--search] [--verify-urls] [--dry-run] [--json-out FILE]
+      Locks contract stubs in RAM, auto-recruits migration nanobots for broken downstream callers,
+      cuts subagent tool-schema input tokens 4-5x via structured JSON calls, and writes one green diff.
+
+  swarm-repo shard <repo> <target-file> <shard-key> <value-or-json> [--tx ID] [--export NAME] [--mode object|json|python-dict|barrel] [--raw-expr] [--as-const] [--no-check]
+      Inserts one worker's keyed entry into a shared .ts/.mjs/.js/.json/.py module in RAM without whole-file
+      overwrite collisions (defaults --tx to 'wave1'; pass --no-check during high-fanout bursts).
+
+  swarm-repo map <prompt-or-file> --items <a,b,c-or-json-file> --target <file> [--repo .] [--tx ID] [--export NAME] [--mode MODE] [--search] [--verify-urls] [--apply] [--allow-dirty]
+      Fans out parallel structured-JSON workers across --items, accumulates all keyed shards in RAM via
+      txShard, runs one whole-repo type/syntax check (+ optional URL check), and promotes when --apply is set.
 
   swarm-repo mcp [--repo .]
       Starts the stdio Model Context Protocol server so logged-in IDE/CLI agents share in-memory
-      tx_id overlays, blast-radius checks, and 1-hop AST slices with zero API-key setup.
+      tx_id overlays, keyed shards, blast-radius checks, and 1-hop AST slices with zero API-key setup.
 
   swarm-repo ticket-slice <repo> <ticket.md-or-text>
-      Extracts only the 1-hop .d.ts neighborhood referenced by a task (~90% smaller on 200+ file repos).
+      Extracts only the 1-hop .d.ts/.pyi neighborhood referenced by a task (~90% smaller on 200+ file repos).
 
-  swarm-repo slice <repo> <target1.ts> [target2.tsx ...] [--tx ID]
-      Builds the minimal 2-4 file .d.ts + stub slice for one nanobot builder or test writer.
+  swarm-repo slice <repo> <target1> [target2 ...] [--tx ID]
+      Builds the minimal 2-4 file .d.ts/.pyi + stub slice for one nanobot builder or test writer.
 
   swarm-repo check <repo> <overlay.json-or-inline-json> [--tx ID]
-      Catches broken downstream callers across the full repo in ~30 ms of RAM with zero disk writes.
+      Catches broken downstream callers across the full repo in ~20-60 ms of RAM with zero disk writes.
 
   swarm-repo blast-radius <repo> <stub-overlay.json-or-inline-json>
-      Pinpoints every unlisted downstream src/ caller broken by a contract change so each gets a 1-turn migrator.
+      Pinpoints every unlisted downstream caller broken by a contract change so each gets a 1-turn migrator.
 
   swarm-repo tx-compose <repo> [tx1,tx2,...]
       Auto-merges disjoint files across concurrent RAM sessions on 1 checkout and isolates colliding shared files.
 
   swarm-repo impact <repo> [overlay.json] [--tx ID]
-      Selects only test suites transitively importing touched src/ modules for sub-second repair loops.
+      Selects only test suites transitively importing touched modules for sub-second repair loops.
 
-  swarm-repo verify <repo> [overlay.json] [--tx ID] [--selective] [--project NAME] [--test-timeout SEC]
-      Runs parallel tests in a virtual workspace hardlink staging tree (mirroring ../supabase & sibling folders).
+  swarm-repo verify <repo> [overlay.json] [--tx ID] [--selective] [--verify-urls] [--project NAME] [--test-timeout SEC]
+      Runs parallel tests (+ optional HTTP dead-link checks) in a virtual workspace hardlink staging tree.
 
-  swarm-repo apply <repo> [overlay.json] [--tx ID] [--selective] [--project NAME] [--test-timeout SEC] [--expected-version N] [--allow-dirty] [--allow-stale]
-      Verifies tests in copy-on-write staging and commits via a Two-Phase Write-Ahead Rollback Journal (WAL).
+  swarm-repo apply <repo> [overlay.json] [--tx ID] [--selective] [--verify-urls] [--project NAME] [--test-timeout SEC] [--expected-version N] [--allow-dirty] [--allow-stale]
+      Verifies tests (+ optional URL liveness) in copy-on-write staging and commits via a crash-atomic WAL.
 
   swarm-repo undo [repo] [journal_id] [--force]
       Restores the working tree from the latest COMMITTED WAL receipt (refusing to clobber post-commit edits unless --force).
@@ -56,8 +64,8 @@ Commands:
   swarm-repo status [repo] | swarm-repo events [repo] [--limit 25]
       Inspects durable tx_id sessions, recent WAL commit receipts, and the 2 MiB JSONL event flight recorder.
 
-  swarm-repo index <repo> | swarm-repo map <repo> | swarm-repo tx-clear <repo> [tx_id]
-      Inspects the cached bidirectional .d.ts import graph or resets active RAM transactions.
+  swarm-repo index <repo> | swarm-repo repo-map <repo> | swarm-repo tx-clear <repo> [tx_id]
+      Inspects the cached bidirectional .d.ts/.pyi import graph or resets active RAM transactions.
 
 Payload format:
   <overlay.json> accepts a JSON file path, inline JSON '{"src/foo.ts":"export ...","src/old.ts":null}', or '-' (stdin).
@@ -69,6 +77,7 @@ function parseFlags(argv) {
   const flags = {};
   const BOOL_KEYS = new Set([
     'no-mcp',
+    'no-check',
     'dry-run',
     'selective',
     'help',
@@ -80,6 +89,11 @@ function parseFlags(argv) {
     'allow-stale',
     'force',
     'smoke',
+    'verify-urls',
+    'search',
+    'raw-expr',
+    'as-const',
+    'apply',
   ]);
   const LIST_KEYS = new Set(['project', 'projects']);
 
@@ -161,6 +175,61 @@ function readTextOrFileArg(arg) {
   return String(arg);
 }
 
+function parseShardCliValue(rawArg) {
+  if (rawArg === undefined) return null;
+  const str = String(rawArg);
+  const trimmed = str.trim();
+  if (trimmed === 'null') return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return str;
+  }
+}
+
+function parseMapItemsArg(rawItems) {
+  if (!rawItems) return [];
+  const str = String(rawItems).trim();
+  if (!str) return [];
+  if (str.startsWith('[')) {
+    const parsed = JSON.parse(str);
+    return Array.isArray(parsed) ? parsed : [];
+  }
+  const maybeFile = path.resolve(str);
+  if (fs.existsSync(maybeFile) && fs.statSync(maybeFile).isFile()) {
+    const body = fs.readFileSync(maybeFile, 'utf8').trim();
+    if (!body) return [];
+    try {
+      const parsed = JSON.parse(body);
+      if (Array.isArray(parsed)) return parsed;
+      if (parsed && typeof parsed === 'object') {
+        return Object.entries(parsed).map(([key, val]) =>
+          val && typeof val === 'object' ? { key, ...val } : { key, label: String(val) }
+        );
+      }
+    } catch {
+      return body
+        .split(/\r?\n|,/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  }
+  return str
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function isExistingDirectory(arg) {
+  if (!arg) return false;
+  try {
+    const p = path.resolve(String(arg));
+    return fs.existsSync(p) && fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 async function main() {
   const rawArgs = process.argv.slice(2);
   if (rawArgs.length === 0 || rawArgs[0] === '-h' || rawArgs[0] === '--help' || rawArgs[0] === 'help') {
@@ -184,7 +253,9 @@ async function main() {
   if (cmd === 'status') {
     const repo = path.resolve(pos[0] || flags.repo || process.cwd());
     const eng = new RepoEngine(repo);
-    process.stdout.write(JSON.stringify(await eng.status({ eventLimit: flags.limit ? Number(flags.limit) : 25 }), null, 2) + '\n');
+    process.stdout.write(
+      JSON.stringify(await eng.status({ eventLimit: flags.limit ? Number(flags.limit) : 25 }), null, 2) + '\n'
+    );
     return;
   }
 
@@ -221,9 +292,11 @@ async function main() {
       process.stdout.write(`swarm-repo doctor - ${rep.repo} (${rep.elapsed_ms} ms)\n\n`);
       for (const c of rep.checks) {
         const mark = c.ok ? '✔' : '✖';
-        process.stdout.write(`  ${mark} [${c.check}] ${c.detail}\n      → ${c.advice}\n`);
+        process.stdout.write(`  ${mark} [${c.check}] ${c.detail}\n      -> ${c.advice}\n`);
       }
-      process.stdout.write(`\nStatus: ${rep.ok ? 'READY' : 'ACTION NEEDED'}${rep.baseline_clean ? '' : ' (note: pre-existing TS errors in repo)'}\n`);
+      process.stdout.write(
+        `\nStatus: ${rep.ok ? 'READY' : 'ACTION NEEDED'}${rep.baseline_clean ? '' : ' (note: pre-existing baseline errors in repo)'}\n`
+      );
     }
     process.exit(rep.ok ? 0 : 1);
   }
@@ -238,9 +311,11 @@ async function main() {
     });
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
     if (!flags.json && process.stdout.isTTY) {
-      const next = Array.isArray(res.next_steps) ? res.next_steps.join('; ') : (res.next_steps || '');
+      const next = Array.isArray(res.next_steps) ? res.next_steps.join('; ') : res.next_steps || '';
       process.stderr.write(`swarm-repo init: indexed ${res.indexed_files} files, skill=${res.skill_installed}\n`);
-      process.stderr.write(`MCP configs: mcp=${res.mcp_config_updated}, cursor=${res.cursor_mcp_config_updated}, vscode=${res.vscode_mcp_config_updated}\n`);
+      process.stderr.write(
+        `MCP configs: mcp=${res.mcp_config_updated}, cursor=${res.cursor_mcp_config_updated}, vscode=${res.vscode_mcp_config_updated}\n`
+      );
       process.stderr.write(`Next steps: ${next}\n`);
     }
     return;
@@ -248,7 +323,9 @@ async function main() {
 
   if (cmd === 'run') {
     if (!pos[0]) {
-      process.stderr.write('Usage: swarm-repo run <prompt-or-ticket.md> [--repo .] [--provider gemini|openai] [--model NAME]\n');
+      process.stderr.write(
+        'Usage: swarm-repo run <prompt-or-ticket.md> [--repo .] [--provider gemini|openai] [--model NAME] [--search] [--verify-urls]\n'
+      );
       process.exit(1);
     }
     const repo = path.resolve(flags.repo || process.cwd());
@@ -258,12 +335,85 @@ async function main() {
       ticketText,
       provider: flags.provider || null,
       model: flags.model || null,
+      search: Boolean(flags.search),
+      verifyUrls: Boolean(flags['verify-urls']),
       concurrency: flags.concurrency ? Number(flags.concurrency) : 16,
       maxFilesPerBuilder: flags['max-files'] ? Number(flags['max-files']) : 1,
       dryRun: Boolean(flags['dry-run']),
       allowDirty: Boolean(flags['allow-dirty']),
       testTimeoutMs: cliTimeoutMs,
       projects: cliProjects,
+      onLog: (line) => process.stderr.write(`${line}\n`),
+    });
+    if (flags['json-out']) {
+      const outP = path.resolve(flags['json-out']);
+      fs.mkdirSync(path.dirname(outP), { recursive: true });
+      fs.writeFileSync(outP, JSON.stringify(res, null, 2) + '\n', 'utf8');
+    }
+    process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+    process.exit(res.ok ? 0 : 1);
+  }
+
+  if (cmd === 'shard') {
+    if (!pos[0] || !pos[1] || !pos[2] || pos[3] === undefined) {
+      process.stderr.write(
+        'Usage: swarm-repo shard <repo> <target-file> <shard-key> <value-or-json> [--tx ID] [--export NAME] [--mode object|json|python-dict|barrel] [--raw-expr] [--as-const] [--no-check]\n'
+      );
+      process.exit(1);
+    }
+    const eng = new RepoEngine(path.resolve(pos[0]));
+    const txId = flags.tx ? String(flags.tx) : 'wave1';
+    const expVer = flags['expected-version'] !== undefined ? Number(flags['expected-version']) : null;
+    const shouldCheck = !flags['no-check'] && flags.check !== false && flags.check !== 'false';
+    const res = await eng.txShard(txId, {
+      target: String(pos[1]),
+      shardKey: String(pos[2]),
+      value: parseShardCliValue(pos[3]),
+      options: {
+        exportName: flags.export || flags['export-name'] || undefined,
+        mode: flags.mode || undefined,
+        rawExpr: Boolean(flags['raw-expr']),
+        asConst: Boolean(flags['as-const']),
+      },
+      check: shouldCheck,
+      expectedVersion: expVer,
+    });
+    process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+    process.exit(res.ok ? 0 : 1);
+  }
+
+  if (
+    cmd === 'map' &&
+    (flags.items !== undefined ||
+      flags.target !== undefined ||
+      !pos[0] ||
+      !isExistingDirectory(pos[0]))
+  ) {
+    const promptArg = pos[0] || flags.prompt;
+    if (!promptArg || !flags.items || !flags.target) {
+      process.stderr.write(
+        'Usage: swarm-repo map <prompt-or-file> --items <a,b,c-or-json-file> --target <file> [--repo .] [--tx ID] [--export NAME] [--mode MODE] [--search] [--verify-urls] [--apply] [--allow-dirty]\n'
+      );
+      process.exit(1);
+    }
+    const repo = path.resolve(flags.repo || process.cwd());
+    const promptText = readTextOrFileArg(promptArg);
+    const items = parseMapItemsArg(flags.items);
+    const res = await runShardedMap({
+      repoRoot: repo,
+      promptText,
+      items,
+      targetPath: String(flags.target),
+      exportName: flags.export || flags['export-name'] || null,
+      mode: flags.mode || null,
+      provider: flags.provider || null,
+      model: flags.model || null,
+      search: Boolean(flags.search),
+      verifyUrls: Boolean(flags['verify-urls']),
+      concurrency: flags.concurrency ? Number(flags.concurrency) : 12,
+      txId: flags.tx ? String(flags.tx) : null,
+      apply: Boolean(flags.apply),
+      allowDirty: Boolean(flags['allow-dirty']),
       onLog: (line) => process.stderr.write(`${line}\n`),
     });
     if (flags['json-out']) {
@@ -284,7 +434,7 @@ async function main() {
 
   if (cmd === 'index') {
     process.stdout.write(JSON.stringify(await eng.index(), null, 2) + '\n');
-  } else if (cmd === 'map') {
+  } else if (cmd === 'map' || cmd === 'repo-map') {
     process.stdout.write((await eng.compactRepoMap()) + '\n');
   } else if (cmd === 'ticket-slice') {
     if (!pos[1]) {
@@ -297,7 +447,7 @@ async function main() {
   } else if (cmd === 'slice') {
     const targets = pos.slice(1);
     if (targets.length === 0) {
-      process.stderr.write('Usage: swarm-repo slice <repo> <target1.ts> [target2.tsx ...] [--tx ID]\n');
+      process.stderr.write('Usage: swarm-repo slice <repo> <target1> [target2 ...] [--tx ID]\n');
       process.exit(1);
     }
     let stubs = {};
@@ -323,6 +473,7 @@ async function main() {
     if (flags.tx) ov = { ...((await eng.txGet(flags.tx)).overlay || {}), ...ov };
     const res = await eng.verifyInStaging(ov, {
       selective: Boolean(flags.selective),
+      verifyUrls: Boolean(flags['verify-urls']),
       timeoutMs: cliTimeoutMs,
       projects: cliProjects,
     });
@@ -335,6 +486,7 @@ async function main() {
       txId: flags.tx || null,
       expectedVersion: expVer,
       selective: Boolean(flags.selective),
+      verifyUrls: Boolean(flags['verify-urls']),
       timeoutMs: cliTimeoutMs,
       projects: cliProjects,
       allowDirty: Boolean(flags['allow-dirty']),

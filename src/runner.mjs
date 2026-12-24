@@ -1,12 +1,14 @@
-// Pure-Node 3-Wave Zero-Worktree Nanobot Runner (`swarm-repo run`).
-// Wave 1: 1-hop AST `.d.ts` slice -> RAM-verified interface skeleton lock
+// Pure-Node 3-Wave Zero-Worktree Nanobot Runner & Sharded Map-Reduce Engine (`swarm-repo` v1.7.0).
+// Wave 1: 1-hop AST `.d.ts` / `.pyi` slice -> RAM-verified interface skeleton lock
 // Wave 2: Promise.all single-file builders + independent behavioral spec-test nanobots (1-hop sliced, 0 tool schemas)
-// Wave 3: Selective AST-impact COW staging -> scoped seam observers -> full-repo atomic apply
+// Wave 3: Selective AST-impact COW staging (+ opt-in HTTP URL liveness) -> scoped seam observers -> full-repo atomic apply
+// Map-Reduce: N parallel workers pouring keyed sub-file shards into 1 shared module in RAM via `txShard`
 import fs from 'node:fs';
 import path from 'node:path';
 import { detectProjectStack } from './adapters.mjs';
 import { RepoEngine, isAmbientShim, isTestPath } from './engine.mjs';
 import { callStructuredModel, resolveProviderConfig } from './providers.mjs';
+import { detectPythonTestRunner, discoverPythonTestFiles, isPythonTestPath } from './python_adapter.mjs';
 
 const PLAN_SCHEMA = {
   type: 'object',
@@ -76,7 +78,17 @@ const OBSERVER_SCHEMA = {
   required: ['replacements', 'cause'],
 };
 
+const SHARD_MAP_SCHEMA = {
+  type: 'object',
+  properties: {
+    key: { type: 'string' },
+    value_json: { type: 'string' },
+  },
+  required: ['key', 'value_json'],
+};
+
 async function mapPool(items, concurrency, fn) {
+  if (!Array.isArray(items) || items.length === 0) return [];
   const results = new Array(items.length);
   let cursor = 0;
   async function worker() {
@@ -91,11 +103,29 @@ async function mapPool(items, concurrency, fn) {
   return results;
 }
 
+function toPosix(p) {
+  return String(p || '').split(path.sep).join('/');
+}
+
+function parseShardValueJson(rawVal) {
+  if (rawVal === null || rawVal === undefined) return null;
+  if (typeof rawVal !== 'string') return rawVal;
+  const trimmed = rawVal.trim();
+  if (!trimmed || trimmed === 'null') return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return trimmed;
+  }
+}
+
 export async function runNanobotWaves({
   repoRoot,
   ticketText,
   provider = null,
   model = null,
+  search = false,
+  verifyUrls = false,
   concurrency = 16,
   maxFilesPerBuilder = 1,
   dryRun = false,
@@ -116,21 +146,41 @@ export async function runNanobotWaves({
   const hasNewDownstreamErrs = (chk) =>
     (chk.downstream_errors || []).some((e) => !baseErrSet.has(`${e.file}::${e.msg}`));
 
+  const projectStack = detectProjectStack(absRepo);
+  const isPythonRepo = projectStack.language === 'python';
+  const isJsOnlyRepo =
+    !isPythonRepo &&
+    (projectStack.language === 'javascript-jsx' ||
+      projectStack.language === 'javascript-esm' ||
+      projectStack.language === 'javascript');
+
   const existingSrc = {};
   const existingTests = new Set();
+  const isRepoTestPath = (rel) => isTestPath(rel) || (isPythonRepo && isPythonTestPath(rel));
   for (const rel of Object.keys(idx0.files || {}).sort()) {
-    if (isTestPath(rel)) existingTests.add(rel);
-    else if (!isAmbientShim(rel)) {
-      existingSrc[rel] = fs.readFileSync(path.join(absRepo, rel), 'utf8');
+    if (isRepoTestPath(rel)) existingTests.add(rel);
+    else if (!isAmbientShim(rel) && !rel.endsWith('.pyi')) {
+      const absFile = path.join(absRepo, rel);
+      if (fs.existsSync(absFile) && fs.statSync(absFile).isFile()) {
+        existingSrc[rel] = fs.readFileSync(absFile, 'utf8');
+      }
     }
   }
   for (const diskTest of RepoEngine.discoverTestFiles(absRepo)) {
     existingTests.add(diskTest);
   }
-  const detectedRunner = eng.detectTestRunner(absRepo, { projects });
-  const hasPathAliases = eng._loadPathRules().rules.length > 0;
-  const projectStack = detectProjectStack(absRepo);
-  const isJsOnlyRepo = projectStack.language === 'javascript-jsx';
+  if (isPythonRepo) {
+    for (const pyTest of discoverPythonTestFiles(absRepo)) {
+      existingTests.add(pyTest);
+    }
+  }
+
+  const rawRunner = eng.detectTestRunner(absRepo, { projects });
+  const detectedRunner =
+    isPythonRepo && !['pytest', 'unittest'].includes(rawRunner.kind)
+      ? detectPythonTestRunner(absRepo)
+      : rawRunner;
+  const hasPathAliases = !isPythonRepo && eng._loadPathRules().rules.length > 0;
 
   const telemetry = {
     provider: cfg.provider,
@@ -142,6 +192,8 @@ export async function runNanobotWaves({
     output_tokens: 0,
     per_agent: [],
   };
+  const collectedSources = [];
+  const seenSources = new Set();
   let toolTimeS = 0;
   let discardedTurns = 0;
 
@@ -158,6 +210,17 @@ export async function runNanobotWaves({
       raw_total_tokens:
         res.usage.uncached_input_tokens + res.usage.cache_read_tokens + res.usage.output_tokens,
     });
+    if (Array.isArray(res.sources)) {
+      for (const s of res.sources) {
+        if (!s) continue;
+        const entry = typeof s === 'string' ? { role: `${phase}:${id}`, url: s } : { role: `${phase}:${id}`, ...s };
+        const key = `${phase}:${id}::${entry.url || JSON.stringify(entry)}`;
+        if (!seenSources.has(key)) {
+          seenSources.add(key);
+          collectedSources.push(entry);
+        }
+      }
+    }
   }
 
   const t0 = performance.now();
@@ -166,25 +229,39 @@ export async function runNanobotWaves({
   const tSl0 = performance.now();
   const ticketSlice = await eng.sliceForTicket(ticketText, idx0);
   toolTimeS += (performance.now() - tSl0) / 1000;
-  onLog(`[wave 1] Locking .d.ts stubs against ${ticketSlice.selected_files.length}/${ticketSlice.total_src_files} sliced src files...`);
+  onLog(
+    `[wave 1] Locking ${isPythonRepo ? 'Python AST' : '.d.ts'} stubs against ${ticketSlice.selected_files.length}/${ticketSlice.total_src_files} sliced src files...`
+  );
 
   telemetry.agents += 1;
   let stubOverlay = {};
   let modPaths = [];
   let newPaths = [];
   let brokenDownstreamCallers = [];
-  const langLabel = isJsOnlyRepo ? 'JavaScript / JSX (pure ESM, zero TypeScript syntax)' : 'TypeScript / TSX';
-  const extHint = isJsOnlyRepo ? '`.js` or `.jsx`' : '`.ts` or `.tsx`';
-  const jsPurityRule = isJsOnlyRepo
-    ? '\n4. PURE JAVASCRIPT ONLY: This repository has no `tsconfig.json`. Do NOT emit TypeScript type annotations, `interface`, `type`, or `.ts`/`.tsx` extensions—use `.js`/`.jsx` only.'
-    : '';
+  const commentPrefix = isPythonRepo ? '#' : '//';
+  const langLabel = isPythonRepo
+    ? 'Python 3'
+    : isJsOnlyRepo
+      ? 'JavaScript / JSX (pure ESM, zero TypeScript syntax)'
+      : 'TypeScript / TSX';
+  const extHint = isPythonRepo ? '`.py`' : isJsOnlyRepo ? '`.js`, `.mjs`, or `.jsx`' : '`.ts` or `.tsx`';
+  const langPurityRule = isPythonRepo
+    ? "\n4. PURE PYTHON 3 ONLY: Emit valid Python 3 (`.py`) syntax with type hints and `raise NotImplementedError('stub')` stub bodies (zero TypeScript or JavaScript syntax)."
+    : isJsOnlyRepo
+      ? '\n4. PURE JAVASCRIPT ONLY: This repository has no `tsconfig.json`. Do NOT emit TypeScript type annotations, `interface`, `type`, or `.ts`/`.tsx` extensions; use `.js`/`.mjs`/`.jsx` only.'
+      : '';
+  const stubExample = isPythonRepo
+    ? "def ...:\n    raise NotImplementedError('stub')"
+    : "export function ... { throw new Error('stub'); }";
+  const newPathScope = isPythonRepo ? 'module' : '`src/...`';
+
   let pPrompt = `Lock the exact cross-file ${langLabel} contract stubs for the feature request below so parallel single-file nanobots and independent spec-test writers can implement every file simultaneously with zero merge conflicts.
 Return JSON matching \`{ "modified_appends": [...], "modified_replacements": [...], "created_stubs": [...] }\` (compact stubs, zero doc comments).
 
 RULES:
-1. \`modified_appends\`: When ONLY adding new exports to an existing file, include ONLY new top-level \`import\` lines and new \`export\` declarations to append.
-2. \`modified_replacements\`: When intentionally changing/refactoring an existing exported function or module contract in an existing file, provide the complete updated stub file in \`full_stub_ts\` (the compiler will automatically detect and recruit parallel nanobots for any broken downstream \`src/\` callers!). Do NOT break pre-existing test suites unless requested.
-3. \`created_stubs\`: For each NEW \`src/...\` (${extHint}) file, provide \`<= 25\` lines with exact imports and \`export function ... { throw new Error('stub'); }\`.${jsPurityRule}
+1. \`modified_appends\`: When ONLY adding new exports to an existing file, include ONLY new top-level \`import\` lines and new exported function/class/declaration stubs to append.
+2. \`modified_replacements\`: When intentionally changing/refactoring an existing exported function or module contract in an existing file, provide the complete updated stub file in \`full_stub_ts\` (the compiler will automatically detect and recruit parallel nanobots for any broken downstream callers!). Do NOT break pre-existing test suites unless requested.
+3. \`created_stubs\`: For each NEW ${newPathScope} (${extHint}) file, provide \`<= 25\` lines with exact imports and \`${stubExample}\`.${langPurityRule}
 
 === 1-HOP REPOSITORY NEIGHBORHOOD (${ticketSlice.selected_files.length} of ${ticketSlice.total_src_files} src files) ===
 ${ticketSlice.text}
@@ -193,7 +270,12 @@ ${ticketSlice.text}
 ${ticketText}`;
 
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const res = await callStructuredModel(cfg, { role: 'plan:p-contract', prompt: pPrompt, schema: PLAN_SCHEMA });
+    const res = await callStructuredModel(cfg, {
+      role: 'plan:p-contract',
+      prompt: pPrompt,
+      schema: PLAN_SCHEMA,
+      search: Boolean(search),
+    });
     recordCall('p-contract', 'plan', res);
     const tChk0 = performance.now();
     const cand = {};
@@ -213,7 +295,9 @@ ${ticketText}`;
     newPaths = Array.from(newMap.keys()).sort();
     for (const [mp, appTxt] of modAppendMap.entries()) {
       const base = existingSrc[mp] || '';
-      cand[mp] = `${base.trimEnd()}\n\n// --- wave-added exports ---\n${appTxt.trim()}\n`;
+      const appendSep =
+        isPythonRepo || mp.endsWith('.py') ? '# --- wave-added exports ---' : '// --- wave-added exports ---';
+      cand[mp] = `${base.trimEnd()}\n\n${appendSep}\n${appTxt.trim()}\n`;
     }
     for (const [mp, fullTxt] of modReplaceMap.entries()) {
       cand[mp] = `${fullTxt.trim()}\n`;
@@ -231,7 +315,10 @@ ${ticketText}`;
     discardedTurns += 1;
     const errs = [
       ...(blast.overlay_errors || []),
-      ...blast.broken_test_callers.map((tf) => ({ file: tf, msg: 'Broke pre-existing regression test suite signature' })),
+      ...blast.broken_test_callers.map((tf) => ({
+        file: tf,
+        msg: 'Broke pre-existing regression test suite signature',
+      })),
     ].slice(0, 14);
     pPrompt += `\n\nPREVIOUS ATTEMPT FAILED RAM CONTRACT CHECK:\n${JSON.stringify(errs, null, 2)}\nReturn corrected complete modified_appends, modified_replacements, and created_stubs.`;
     stubOverlay = cand;
@@ -240,10 +327,24 @@ ${ticketText}`;
 
   const implTargets = [];
   for (const p of [...modPaths, ...newPaths]) {
-    if ((p.endsWith('/types.ts') || p.includes('/types/')) && !String(stubOverlay[p] || '').includes('throw new Error')) continue;
+    if (
+      !isPythonRepo &&
+      (p.endsWith('/types.ts') || p.includes('/types/')) &&
+      !String(stubOverlay[p] || '').includes('throw new Error')
+    ) {
+      continue;
+    }
+    if (isPythonRepo && p.endsWith('.pyi')) continue;
     implTargets.push(p);
   }
-  const isRouterFile = (p) => p.endsWith('/cli.ts') || p.endsWith('/gateway.ts') || p.endsWith('/router.ts');
+  const isRouterFile = (p) =>
+    p.endsWith('/cli.ts') ||
+    p.endsWith('/gateway.ts') ||
+    p.endsWith('/router.ts') ||
+    p.endsWith('/cli.py') ||
+    p.endsWith('/router.py') ||
+    p.endsWith('/app.py') ||
+    p.endsWith('/main.py');
   const regular = implTargets.filter((p) => !isRouterFile(p));
   const routers = implTargets.filter(isRouterFile);
   const batches = [];
@@ -258,7 +359,13 @@ ${ticketText}`;
   }
   for (const r of routers) batches.push({ paths: [r], migrateErrors: null });
 
-  const nonTypeTargets = Object.keys(stubOverlay).sort().filter((p) => !p.endsWith('/types.ts'));
+  const allStubKeys = Object.keys(stubOverlay).sort();
+  const nonTypeTargets = allStubKeys.filter(
+    (p) =>
+      !p.endsWith('/types.ts') &&
+      !p.endsWith('.pyi') &&
+      (allStubKeys.length === 1 || path.posix.basename(p) !== '__init__.py')
+  );
   const testShards = nonTypeTargets.map((t) => [t]);
 
   // ---------------- WAVE 2: PARALLEL 1-HOP SLICED NANOBOTS ----------------
@@ -280,18 +387,24 @@ ${ticketText}`;
 
       const existingBlocks = job.paths
         .filter((p) => p in existingSrc)
-        .map((p) => `// === ORIGINAL EXISTING FILE: ${p} ===\n${existingSrc[p]}`)
+        .map((p) => `${commentPrefix} === ORIGINAL EXISTING FILE: ${p} ===\n${existingSrc[p]}`)
         .join('\n\n');
 
       const migrateNote = job.migrateErrors
         ? `\nCOMPILER-DISCOVERED DOWNSTREAM CALLER ERRORS TO MIGRATE IN ${job.paths.join(', ')}:\n${job.migrateErrors.join('\n')}\n`
         : '';
 
+      const purityHint = isPythonRepo
+        ? ' Write valid Python 3 (`.py`) only.'
+        : isJsOnlyRepo
+          ? ' Write pure ESM JavaScript/JSX with zero TypeScript syntax.'
+          : '';
+
       let bPrompt = `Implement complete ${langLabel} source for ONLY: ${job.paths.join(', ')}.
 Return JSON \`{ "files": [{ "path": "...", "content": "..." }] }\`.
 
 RULES:
-1. Match the EXACT exported names and signatures from the locked stubs below.${isJsOnlyRepo ? ' Write pure ESM JavaScript/JSX with zero TypeScript syntax.' : ''}
+1. Match the EXACT exported names and signatures from the locked stubs below.${purityHint}
 2. For modified or migrated existing files, update callers to satisfy the new contract while preserving existing behavior.${migrateNote}
 
 === 1-HOP AST NEIGHBORHOOD & LOCKED STUBS (${bSlice.included_files.length} files) ===
@@ -304,7 +417,12 @@ ${ticketText}`;
 
       let accepted = {};
       for (let att = 1; att <= 3; att++) {
-        const res = await callStructuredModel(cfg, { role: `slot:${id}`, prompt: bPrompt, schema: FILES_SCHEMA });
+        const res = await callStructuredModel(cfg, {
+          role: `slot:${id}`,
+          prompt: bPrompt,
+          schema: FILES_SCHEMA,
+          search: Boolean(search),
+        });
         recordCall(id, 'slot', res);
         const got = {};
         for (const x of res.data?.files || []) {
@@ -326,30 +444,59 @@ ${ticketText}`;
         const ownErrs = (chk.overlay_errors || []).filter((e) => job.paths.includes(e.file));
         if (ownErrs.length === 0 && (brokenDownstreamCallers.length > 0 || !hasNewDownstreamErrs(chk))) break;
         discardedTurns += 1;
-        const errs = (ownErrs.length > 0 ? ownErrs : [...(chk.overlay_errors || []), ...(chk.downstream_errors || [])]).slice(0, 10);
+        const errs = (
+          ownErrs.length > 0 ? ownErrs : [...(chk.overlay_errors || []), ...(chk.downstream_errors || [])]
+        ).slice(0, 10);
         bPrompt += `\n\nRAM TYPECHECK ERRORS:\n${JSON.stringify(errs, null, 2)}\nFix while preserving exact locked export signatures.`;
       }
       return { dt: localTool, files: accepted };
     }
 
     const id = `t${job.idx}`;
-    const isJsxTarget = job.paths.some((p) => p.endsWith('.tsx') || p.endsWith('.jsx'));
-    const testExt = isJsOnlyRepo ? (isJsxTarget ? 'jsx' : 'js') : (isJsxTarget ? 'tsx' : 'ts');
-    const testPath = `tests/w-wave-${job.idx}.test.${testExt}`;
     const tS0 = performance.now();
     const tSlice = await eng.sliceForTargets(job.paths, stubOverlay, idx0, { includeImporters: false });
     let localTool = (performance.now() - tS0) / 1000;
 
-    const relExtNote = isJsOnlyRepo ? 'explicit `.js`/`.jsx` relative import paths (`../src/...`)' : 'explicit `.ts`/`.tsx` relative import paths (`../src/...`)';
-    const typeImportNote = isJsOnlyRepo ? 'pure ESM JavaScript/JSX (zero TypeScript syntax)' : '`import type` for types';
-    const runnerImportRule =
-      detectedRunner.kind === 'vitest'
-        ? `1. \`import { describe, it, expect } from 'vitest';\` (matching the repository's Vitest runner)${hasPathAliases ? '' : ` with ${relExtNote}`}, ${typeImportNote}.`
-        : detectedRunner.kind === 'jest'
-          ? `1. Use Jest \`describe/test/expect\` assertions matching existing tests, ${typeImportNote}.`
-          : `1. \`import test from 'node:test'; import assert from 'node:assert/strict';\`${hasPathAliases ? ' using `@/...` or extensionless imports matching the locked stubs' : ` with ${relExtNote}`}, ${typeImportNote}.`;
+    let testPath;
+    let tPrompt;
+    if (isPythonRepo) {
+      testPath = `tests/test_wave_${job.idx}.py`;
+      const pyRunnerRule =
+        detectedRunner.kind === 'pytest'
+          ? '1. Write a Python 3 `pytest` module (`def test_...():` functions with plain `assert` statements, plus `import pytest` when using `pytest.raises`), importing the target symbols matching the locked stubs.'
+          : `1. Write a Python 3 \`unittest\` module (\`import unittest\` and \`class TestWave${job.idx}(unittest.TestCase):\` with \`self.assertEqual\` / \`self.assertTrue\` / \`self.assertRaises\`), importing the target symbols matching the locked stubs.`;
 
-    let tPrompt = `Write a concise ${isJsOnlyRepo ? 'JavaScript/JSX' : 'TypeScript'} test file \`${testPath}\` (\`<= 45\` lines, 2 to 4 test cases) testing ONLY the new/extended exports of \`${job.paths.join(', ')}\`.
+      tPrompt = `Write a concise Python 3 test file \`${testPath}\` (\`<= 45\` lines, 2 to 4 test cases) testing ONLY the new/extended functions or classes of \`${job.paths.join(', ')}\`.
+Return JSON \`{ "test_code": "..." }\`.
+
+RULES:
+${pyRunnerRule}
+2. Test strictly what the Feature Request explicitly specifies for \`${job.paths.join(', ')}\` (never invent unstated rules).
+3. For hash/digest outputs, assert format (8-char lowercase hex), determinism, and order-invariance rather than hand-computing hex vectors.
+
+=== 1-HOP LOCKED STUB NEIGHBORHOOD (${tSlice.included_files.length} files) ===
+${tSlice.text}
+
+=== FEATURE REQUEST ===
+${ticketText}`;
+    } else {
+      const isJsxTarget = job.paths.some((p) => p.endsWith('.tsx') || p.endsWith('.jsx'));
+      const isMjsTarget = isJsOnlyRepo && job.paths.every((p) => p.endsWith('.mjs'));
+      const testExt = isJsOnlyRepo ? (isJsxTarget ? 'jsx' : isMjsTarget ? 'mjs' : 'js') : isJsxTarget ? 'tsx' : 'ts';
+      testPath = `tests/w-wave-${job.idx}.test.${testExt}`;
+
+      const relExtNote = isJsOnlyRepo
+        ? 'explicit `.js`/`.jsx` relative import paths (`../src/...`)'
+        : 'explicit `.ts`/`.tsx` relative import paths (`../src/...`)';
+      const typeImportNote = isJsOnlyRepo ? 'pure ESM JavaScript/JSX (zero TypeScript syntax)' : '`import type` for types';
+      const runnerImportRule =
+        detectedRunner.kind === 'vitest'
+          ? `1. \`import { describe, it, expect } from 'vitest';\` (matching the repository's Vitest runner)${hasPathAliases ? '' : ` with ${relExtNote}`}, ${typeImportNote}.`
+          : detectedRunner.kind === 'jest'
+            ? `1. Use Jest \`describe/test/expect\` assertions matching existing tests, ${typeImportNote}.`
+            : `1. \`import test from 'node:test'; import assert from 'node:assert/strict';\`${hasPathAliases ? ' using `@/...` or extensionless imports matching the locked stubs' : ` with ${relExtNote}`}, ${typeImportNote}.`;
+
+      tPrompt = `Write a concise ${isJsOnlyRepo ? 'JavaScript/JSX' : 'TypeScript'} test file \`${testPath}\` (\`<= 45\` lines, 2 to 4 test cases) testing ONLY the new/extended exports of \`${job.paths.join(', ')}\`.
 Return JSON \`{ "test_code": "..." }\`.
 
 RULES:
@@ -363,10 +510,16 @@ ${tSlice.text}
 
 === FEATURE REQUEST ===
 ${ticketText}`;
+    }
 
     let finalCode = '';
     for (let att = 1; att <= 2; att++) {
-      const res = await callStructuredModel(cfg, { role: `test:${id}`, prompt: tPrompt, schema: TEST_SCHEMA });
+      const res = await callStructuredModel(cfg, {
+        role: `test:${id}`,
+        prompt: tPrompt,
+        schema: TEST_SCHEMA,
+        search: Boolean(search),
+      });
       recordCall(id, 'test', res);
       finalCode = String(res.data?.test_code || '');
       const tC0 = performance.now();
@@ -386,10 +539,11 @@ ${ticketText}`;
   }
 
   // ---------------- WAVE 3: SELECTIVE COW STAGING -> SEAM OBSERVERS -> ATOMIC APPLY ----------------
-  onLog(`[wave 3] Running hardlink COW staging verification...`);
+  onLog('[wave 3] Running hardlink COW staging verification...');
   const tV0 = performance.now();
   let ver = await eng.verifyInStaging(liveOverlay, {
     selective: true,
+    verifyUrls: Boolean(verifyUrls),
     timeoutMs: testTimeoutMs,
     projects,
   });
@@ -412,6 +566,33 @@ ${ticketText}`;
           files: [f],
           error: JSON.stringify(errs.slice(0, 10), null, 2),
         }));
+    } else if (
+      Array.isArray(ver.broken_urls) &&
+      ver.broken_urls.length > 0 &&
+      (!ver.attributed_failures || ver.attributed_failures.length === 0)
+    ) {
+      const byFile = new Map();
+      for (const b of ver.broken_urls) {
+        const bUrl = typeof b === 'string' ? b : b?.url;
+        const explicitFile = typeof b === 'object' && b?.file && b.file in liveOverlay ? b.file : null;
+        if (explicitFile) {
+          if (!byFile.has(explicitFile)) byFile.set(explicitFile, []);
+          byFile.get(explicitFile).push(b);
+        } else if (bUrl) {
+          for (const [ovFile, ovTxt] of Object.entries(liveOverlay)) {
+            if (typeof ovTxt === 'string' && ovTxt.includes(bUrl)) {
+              if (!byFile.has(ovFile)) byFile.set(ovFile, []);
+              byFile.get(ovFile).push(b);
+            }
+          }
+        }
+      }
+      obsJobs = Array.from(byFile.entries())
+        .slice(0, 6)
+        .map(([f, broken]) => ({
+          files: [f],
+          error: `Broken URL(s) failed HTTP liveness check:\n${JSON.stringify(broken, null, 2)}`,
+        }));
     } else {
       obsJobs = (ver.attributed_failures || []).slice(0, 6).map((af) => ({
         files: af.is_new_test ? [...af.suspect_src_files, af.test_file] : [...af.suspect_src_files],
@@ -429,15 +610,21 @@ ${ticketText}`;
       const viewPaths = Array.from(new Set([...job.files, ...(job.test_file ? [job.test_file] : [])]));
       const joined = viewPaths
         .map((vp) => {
-          const txt = vp in liveOverlay ? liveOverlay[vp] : (fs.existsSync(path.join(absRepo, vp)) ? fs.readFileSync(path.join(absRepo, vp), 'utf8') : '');
+          const txt =
+            vp in liveOverlay
+              ? liveOverlay[vp]
+              : fs.existsSync(path.join(absRepo, vp))
+                ? fs.readFileSync(path.join(absRepo, vp), 'utf8')
+                : '';
           const roTag = existingTests.has(vp) ? ' (PRE-EXISTING REGRESSION TEST - READ-ONLY, DO NOT MODIFY)' : '';
-          return `// === FILE: ${vp}${roTag} ===\n${txt}`;
+          return `${commentPrefix} === FILE: ${vp}${roTag} ===\n${txt}`;
         })
         .join('\n\n');
 
+      const waveTestPattern = isPythonRepo ? 'tests/test_wave_*.py' : 'tests/w-wave-*.test.*';
       const oPrompt = `You are behavioral seam observer \`${oid}\`. Inspect the failing evidence and touching modules against the Feature Request.
-- Fix \`src/...\` if the implementation violated the Feature Request.
-- Fix a newly generated \`tests/w-wave-*.test.ts\` assertion ONLY if the test contradicts the Feature Request (NEVER edit pre-existing regression tests).
+- Fix implementation modules if the code violated the Feature Request.
+- Fix a newly generated \`${waveTestPattern}\` assertion ONLY if the test contradicts the Feature Request (NEVER edit pre-existing regression tests).
 Return JSON \`{ "replacements": [{ "path": "...", "content": "..." }], "cause": "..." }\`.
 
 === FAILURE EVIDENCE ===
@@ -449,7 +636,12 @@ ${joined}
 === FEATURE REQUEST ===
 ${ticketText}`;
 
-      const res = await callStructuredModel(cfg, { role: `repair:${oid}`, prompt: oPrompt, schema: OBSERVER_SCHEMA });
+      const res = await callStructuredModel(cfg, {
+        role: `repair:${oid}`,
+        prompt: oPrompt,
+        schema: OBSERVER_SCHEMA,
+        search: Boolean(search),
+      });
       recordCall(oid, 'repair', res);
       return res.data?.replacements || [];
     });
@@ -469,6 +661,7 @@ ${ticketText}`;
     const tVr = performance.now();
     ver = await eng.verifyInStaging(liveOverlay, {
       selective: true,
+      verifyUrls: Boolean(verifyUrls),
       timeoutMs: testTimeoutMs,
       projects,
     });
@@ -482,6 +675,7 @@ ${ticketText}`;
         ver = await eng.verifyInStaging(liveOverlay, {
           selective: false,
           skipTypecheck: true,
+          verifyUrls: Boolean(verifyUrls),
           timeoutMs: testTimeoutMs,
           projects,
         });
@@ -489,6 +683,7 @@ ${ticketText}`;
     } else {
       ver = await eng.applyVerified(liveOverlay, {
         priorVerification: ver,
+        verifyUrls: Boolean(verifyUrls),
         allowDirty,
         timeoutMs: testTimeoutMs,
         projects,
@@ -525,6 +720,8 @@ ${ticketText}`;
     observers_spawned: observersSpawned,
     compiler_recruited_callers: brokenDownstreamCallers.map((x) => x.file),
     discarded_turns: discardedTurns,
+    ...(verifyUrls ? { broken_urls: ver.broken_urls || [] } : {}),
+    ...(search || collectedSources.length > 0 ? { sources: collectedSources } : {}),
     context_slicing: {
       repo_total_src_files: ticketSlice.total_src_files,
       wave1_selected_src_files: ticketSlice.selected_files.length,
@@ -534,6 +731,220 @@ ${ticketText}`;
       builder_vs_full_dts_reduction_pct:
         Math.round((1 - meanBuilderChars / Math.max(1, ticketSlice.full_chars)) * 1000) / 10,
     },
+    telemetry: {
+      ...telemetry,
+      raw_total_tokens: rawTotal,
+      price_weighted_tokens_estimate: weightedEst,
+    },
+  };
+}
+
+export async function runShardedMap({
+  repoRoot,
+  promptText,
+  items = [],
+  targetPath,
+  exportName = null,
+  mode = null,
+  provider = null,
+  model = null,
+  search = false,
+  verifyUrls = false,
+  concurrency = 12,
+  txId = null,
+  apply = false,
+  allowDirty = false,
+  onLog = () => {},
+} = {}) {
+  const absRepo = path.resolve(repoRoot || process.cwd());
+  if (!targetPath || !String(targetPath).trim()) {
+    return { ok: false, stage: 'config', error: 'runShardedMap requires a non-empty targetPath.' };
+  }
+
+  const normalizedItems = [];
+  for (const rawItem of items || []) {
+    if (typeof rawItem === 'string') {
+      const k = rawItem.trim();
+      if (k) normalizedItems.push({ key: k, label: k, detail: null });
+    } else if (rawItem && typeof rawItem === 'object') {
+      const k = String(rawItem.key ?? rawItem.shard_key ?? rawItem.id ?? '').trim();
+      if (!k) continue;
+      const lbl = String(rawItem.label ?? rawItem.name ?? k).trim();
+      normalizedItems.push({
+        key: k,
+        label: lbl || k,
+        detail: rawItem.context ?? rawItem.detail ?? null,
+      });
+    }
+  }
+  if (normalizedItems.length === 0) {
+    return { ok: false, stage: 'config', error: 'runShardedMap requires at least one shard item in items.' };
+  }
+
+  const cfg = resolveProviderConfig({ provider, model, repoRoot: absRepo });
+  if (!cfg.ok) {
+    return { ok: false, stage: 'config', error: cfg.error };
+  }
+
+  const normTarget = toPosix(String(targetPath).trim()).replace(/^\.\//, '');
+  const effectiveTxId = txId ? String(txId) : `map-${Date.now().toString(36)}`;
+  const eng = new RepoEngine(absRepo);
+
+  let existingPreview = '';
+  const absTarget = path.resolve(absRepo, normTarget);
+  if (fs.existsSync(absTarget) && fs.statSync(absTarget).isFile()) {
+    try {
+      const previewTxt = fs.readFileSync(absTarget, 'utf8').split('\n').slice(0, 60).join('\n');
+      existingPreview = `\n=== EXISTING TARGET PREVIEW (${normTarget}) ===\n${previewTxt}\n`;
+    } catch {}
+  }
+
+  const telemetry = {
+    provider: cfg.provider,
+    model: cfg.model,
+    agents: normalizedItems.length,
+    calls: 0,
+    uncached_input_tokens: 0,
+    cache_read_tokens: 0,
+    output_tokens: 0,
+    per_agent: [],
+  };
+  const sources = [];
+  const seenSources = new Set();
+  let toolTimeS = 0;
+  const t0 = performance.now();
+
+  onLog(
+    `[map] Fanning out ${normalizedItems.length} parallel shard worker(s) into ${normTarget} (tx=${effectiveTxId})...`
+  );
+
+  const workerOuts = await mapPool(normalizedItems, concurrency, async (item) => {
+    const detailLine = item.detail ? `\nItem context: ${String(item.detail)}` : '';
+    const exportHint = exportName ? ` (export identifier: \`${exportName}\`)` : '';
+    const modeHint = mode ? ` (assembly mode: \`${mode}\`)` : '';
+    const prompt = `Produce the single keyed shard entry for key \`${item.key}\` (${item.label}) in target file \`${normTarget}\`${exportHint}${modeHint}.${detailLine}
+Return JSON matching \`{ "key": "${item.key}", "value_json": "<JSON-encoded value>" }\`.
+
+RULES:
+1. \`key\` MUST equal \`"${item.key}"\`.
+2. \`value_json\` MUST be a valid JSON-encoded string representing ONLY the value assigned to \`${item.key}\` (for example \`"\\"https://example.gov\\""\` for a string URL, \`"{\\"name\\":\\"...\\",\\"url\\":\\"...\\"}"\` for an object, \`"[...]"\` for an array, or \`"null"\` to omit/delete).${existingPreview}
+=== TASK ===
+${promptText}`;
+
+    const res = await callStructuredModel(cfg, {
+      role: `map:${item.key}`,
+      prompt,
+      schema: SHARD_MAP_SCHEMA,
+      search: Boolean(search),
+    });
+
+    telemetry.calls += 1;
+    telemetry.uncached_input_tokens += res.usage.uncached_input_tokens;
+    telemetry.cache_read_tokens += res.usage.cache_read_tokens;
+    telemetry.output_tokens += res.usage.output_tokens;
+    telemetry.per_agent.push({
+      id: `map:${item.key}`,
+      phase: 'map',
+      elapsed_s: res.elapsed_s,
+      ...res.usage,
+      raw_total_tokens:
+        res.usage.uncached_input_tokens + res.usage.cache_read_tokens + res.usage.output_tokens,
+    });
+
+    if (Array.isArray(res.sources)) {
+      for (const s of res.sources) {
+        if (!s) continue;
+        const entry = typeof s === 'string' ? { shard_key: item.key, url: s } : { shard_key: item.key, ...s };
+        const dedup = `${item.key}::${entry.url || JSON.stringify(entry)}`;
+        if (!seenSources.has(dedup)) {
+          seenSources.add(dedup);
+          sources.push(entry);
+        }
+      }
+    }
+
+    const parsedVal = parseShardValueJson(res.data?.value_json);
+    const shardOptions = {};
+    if (exportName) shardOptions.exportName = exportName;
+    if (mode) shardOptions.mode = mode;
+
+    const tSh0 = performance.now();
+    await eng.txShard(effectiveTxId, {
+      target: normTarget,
+      shardKey: item.key,
+      value: parsedVal,
+      options: shardOptions,
+      check: false,
+    });
+    const dt = (performance.now() - tSh0) / 1000;
+    return { key: item.key, value: parsedVal, dt };
+  });
+
+  const shards = {};
+  for (const out of workerOuts) {
+    toolTimeS += out.dt;
+    shards[out.key] = out.value;
+  }
+
+  const tChk0 = performance.now();
+  const checkRes = await eng.txPut(effectiveTxId, {}, true);
+  const txSnap = await eng.txGet(effectiveTxId);
+  toolTimeS += (performance.now() - tChk0) / 1000;
+
+  const assembledContent =
+    txSnap?.overlay?.[normTarget] ?? txSnap?.overlay?.[targetPath] ?? null;
+
+  let finalRes = checkRes;
+  if (checkRes.ok) {
+    const tFin0 = performance.now();
+    if (apply) {
+      onLog(`[map] Promoting verified sharded target ${normTarget} to working tree...`);
+      finalRes = await eng.applyVerified(
+        {},
+        {
+          txId: effectiveTxId,
+          verifyUrls: Boolean(verifyUrls),
+          allowDirty: Boolean(allowDirty),
+        }
+      );
+    } else if (verifyUrls) {
+      onLog(`[map] Verifying staging & HTTP URL liveness for ${normTarget}...`);
+      finalRes = await eng.verifyInStaging(txSnap.overlay || {}, {
+        verifyUrls: true,
+      });
+    }
+    toolTimeS += (performance.now() - tFin0) / 1000;
+  }
+
+  const wallS = Math.round(performance.now() - t0) / 1000;
+  const rawTotal =
+    telemetry.uncached_input_tokens + telemetry.cache_read_tokens + telemetry.output_tokens;
+  const weightedEst =
+    Math.round(
+      (telemetry.uncached_input_tokens * 1.0 +
+        telemetry.cache_read_tokens * 0.1 +
+        telemetry.output_tokens * 5.0) *
+        10
+    ) / 10;
+
+  return {
+    ok: Boolean(finalRes.ok),
+    repo: absRepo,
+    tx_id: effectiveTxId,
+    target: normTarget,
+    shard_count: normalizedItems.length,
+    shards,
+    applied: Boolean(apply && finalRes.ok),
+    applied_files: apply && finalRes.ok ? finalRes.applied_files || [normTarget] : [],
+    assembled_content: assembledContent,
+    overlay_errors: finalRes.overlay_errors || checkRes.overlay_errors || [],
+    downstream_errors: finalRes.downstream_errors || checkRes.downstream_errors || [],
+    broken_urls: finalRes.broken_urls || [],
+    ...(finalRes.error_code ? { error_code: finalRes.error_code } : {}),
+    ...(finalRes.error ? { error: finalRes.error } : {}),
+    sources,
+    wall_s: wallS,
+    engine_tool_s: Math.round(toolTimeS * 1000) / 1000,
     telemetry: {
       ...telemetry,
       raw_total_tokens: rawTotal,

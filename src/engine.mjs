@@ -1,6 +1,7 @@
-// Pure-Node zero-worktree TypeScript & TSX repository engine (`swarm-repo` v1.4).
-// Provides 1-hop AST `.d.ts` neighborhood slicing, compiler blast-radius discovery,
-// Vitest / Jest / `node:test` auto-detected hardlink copy-on-write staging, `tx_id` RAM sessions,
+// Pure-Node zero-worktree TypeScript, JavaScript/JSX (Vite, Next.js & Vanilla ESM), and Python repository engine (`swarm-repo` v1.7.0).
+// Provides 1-hop AST `.d.ts` / Python signature neighborhood slicing, compiler blast-radius discovery,
+// Vitest / Jest / `node:test` / `pytest` / `unittest` auto-detected hardlink copy-on-write staging,
+// `tx_id` RAM sessions + lock-free sub-file keyed shards (`txShard`), opt-in URL liveness verification,
 // single-pass failure attribution, zero-duplicate Wave 3 promotion, and `doctor` preflight diagnostics.
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -20,13 +21,24 @@ import {
   recordRepoEvent,
   undoWalCommit,
 } from './observability.mjs';
+import {
+  detectPythonTestRunner,
+  discoverPythonTestFiles,
+  extractFailedPythonTestFiles,
+  extractPythonImports,
+  findPythonExecutable,
+  isPythonTestPath,
+  runPythonTestsInStage,
+} from './python_adapter.mjs';
+import { assembleShardedContent, verifyOverlayUrls } from './shards.mjs';
 
 const SELF_DIR = path.dirname(fileURLToPath(import.meta.url));
 const TS_LOADER_PATH = path.join(SELF_DIR, 'ts_loader.mjs');
 const TS_LOADER_URL = pathToFileURL(TS_LOADER_PATH).href;
 const EXPORT_SYM_RE = /\bexport\s+(?:declare\s+)?(?:async\s+)?(?:function|interface|type|const|class|let|enum)\s+([A-Za-z_]\w*)/g;
+const PY_EXPORT_SYM_RE = /^(?:async\s+def|def|class)\s+([A-Za-z_]\w*)|^([A-Za-z_][A-Za-z0-9_]*)\s*(?::|=)/gm;
 const TEST_FILE_RE = /\.(test|spec)\.(tsx|jsx|mts|cts|mjs|cjs|ts|js)$/i;
-const CONTRACT_PATH_RE = /(?:contract|\/types\/|types\.|schema|model|const|config|interface|shared|\/index\.)/i;
+const CONTRACT_PATH_RE = /(?:contract|\/types\/|types\.|schema|model|const|config|interface|shared|\/index\.|\/__init__\.py$)/i;
 
 export const STAGE_SKIP_DIRS = new Set([
   '.git',
@@ -48,6 +60,14 @@ export const STAGE_SKIP_DIRS = new Set([
   'shots',
   '.staging',
   '.swarm-repo',
+  '.venv',
+  'venv',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.tox',
+  'htmlcov',
 ]);
 
 const TEST_DISCOVERY_SKIP_DIRS = new Set([
@@ -63,15 +83,17 @@ const TEST_DISCOVERY_SKIP_DIRS = new Set([
   'fixtures',
 ]);
 
-const TEST_HELPER_FILENAME_RE = /^(?:utils?|helpers?|setup|fixtures?|mocks?|config|constants?|types?)\.[^/]+$/i;
+const TEST_HELPER_FILENAME_RE = /^(?:__init__|conftest|utils?|helpers?|setup|fixtures?|mocks?|config|constants?|types?)\.[^/]+$/i;
 
 export function isTestPath(rel) {
-  const base = path.posix.basename(rel);
+  const posixRel = toPosix(String(rel || ''));
+  if (isPythonTestPath(posixRel)) return true;
+  const base = path.posix.basename(posixRel);
   if (TEST_FILE_RE.test(base)) return true;
-  if (rel.startsWith('__tests__/') || rel.includes('/__tests__/')) {
+  if (posixRel.startsWith('__tests__/') || posixRel.includes('/__tests__/')) {
     return !TEST_HELPER_FILENAME_RE.test(base);
   }
-  if (rel.startsWith('tests/') || rel.startsWith('test/')) {
+  if (posixRel.startsWith('tests/') || posixRel.startsWith('test/')) {
     return !TEST_HELPER_FILENAME_RE.test(base);
   }
   return false;
@@ -115,7 +137,7 @@ function copyTreeHardlink(srcDir, dstDir) {
 
 const MAX_RUNNER_BUFFER_BYTES = 64 * 1024 * 1024; // 64 MiB stdout/stderr buffer for large multi-project Vitest runs
 const DEFAULT_VITEST_JEST_TIMEOUT_MS = 300_000; // 5 minutes default for multi-project + browser Vitest/Jest suites
-const DEFAULT_NODE_TEST_TIMEOUT_MS = 180_000; // 3 minutes default for node:test suites
+const DEFAULT_NODE_TEST_TIMEOUT_MS = 180_000; // 3 minutes default for node:test and Python pytest/unittest suites
 
 function realpathSafe(p) {
   try {
@@ -487,9 +509,27 @@ export function extractFailedTestFiles(rawOutput, chosenTests) {
   return found;
 }
 
+function formatBrokenUrlsSummary(brokenUrls = []) {
+  return brokenUrls
+    .slice(0, 5)
+    .map((item) => {
+      if (typeof item === 'string') return item;
+      if (!item || typeof item !== 'object') return String(item);
+      const u = item.url || 'unknown-url';
+      const where = item.file ? ` (${item.file}${item.line ? ':' + item.line : ''})` : '';
+      const why = item.status ? ` [HTTP ${item.status}]` : item.reason || item.error ? ` [${item.reason || item.error}]` : '';
+      return `${u}${where}${why}`;
+    })
+    .join(', ');
+}
+
 export class RepoEngine {
   constructor(repoRoot) {
     this.repo = path.resolve(repoRoot);
+  }
+
+  static assembleShards(args) {
+    return assembleShardedContent(args);
   }
 
   async index() {
@@ -514,6 +554,19 @@ export class RepoEngine {
 
   async txList() {
     return rpcDaemon(this.repo, { op: 'tx_list' });
+  }
+
+  async txShard(txId, { target, shardKey, value, options = {}, check = true, expectedVersion = null } = {}) {
+    return rpcDaemon(this.repo, {
+      op: 'tx_shard',
+      tx_id: txId,
+      target,
+      shard_key: shardKey,
+      value,
+      options,
+      check,
+      expected_version: expectedVersion,
+    });
   }
 
   async txCompose(txIds = null) {
@@ -619,9 +672,9 @@ export class RepoEngine {
         configError = String(err && err.message ? err.message : err);
       }
     } else if (stack.supported) {
-      // Zero-tsconfig Vite / React / Node `.js` & `.jsx` repository
+      // Zero-tsconfig Vite / React / Vanilla ESM / Node `.js`, `.mjs` & `.jsx` repository (or Python)
       configOk = true;
-      synthesizedJs = true;
+      synthesizedJs = stack.adapter !== 'python';
     }
 
     const mergedPaths = { ...viteAliases, ...(compilerOptions.paths || {}) };
@@ -661,10 +714,16 @@ export class RepoEngine {
     const repoCfg = loadRepoSwarmConfig(this.repo);
     const cfgVal = parseDurationMs(repoCfg.testTimeoutMs ?? repoCfg.timeoutMs ?? null);
     if (cfgVal !== null) return cfgVal;
-    return runnerKind === 'node' ? DEFAULT_NODE_TEST_TIMEOUT_MS : DEFAULT_VITEST_JEST_TIMEOUT_MS;
+    return ['node', 'pytest', 'unittest'].includes(runnerKind)
+      ? DEFAULT_NODE_TEST_TIMEOUT_MS
+      : DEFAULT_VITEST_JEST_TIMEOUT_MS;
   }
 
   detectTestRunner(targetRoot = this.repo, { projects = null } = {}) {
+    if (detectProjectStack(this.repo).adapter === 'python') {
+      return detectPythonTestRunner(this.repo, targetRoot);
+    }
+
     const repoCfg = loadRepoSwarmConfig(this.repo);
     const envOverride = process.env.SWARM_REPO_TEST_RUNNER;
     let explicit = envOverride ? envOverride.trim().toLowerCase() : null;
@@ -781,7 +840,11 @@ export class RepoEngine {
     return null;
   }
 
-  extractRepoImports(relFile, code, knownMap = null, { runtimeOnly = false } = {}) {
+  extractRepoImports(relFile, code, knownMap = null, opts = {}) {
+    if (String(relFile || '').endsWith('.py')) {
+      return extractPythonImports(relFile, code, knownMap);
+    }
+    const { runtimeOnly = false } = opts || {};
     const out = [];
     const text = String(code || '');
     const addSpec = (spec) => {
@@ -808,6 +871,8 @@ export class RepoEngine {
   }
 
   formatDtsBlock(rel, info, maxImportersShown = 6) {
+    const isPy = String(rel || '').endsWith('.py');
+    const cmt = isPy ? '#' : '//';
     const allImps = [...(info.local_imports || []), ...(info.external_imports || [])];
     const imps = allImps.length > 0 ? allImps.join(', ') : 'none';
     const srcImporters = (info.importers || []).filter((x) => !isTestPath(x));
@@ -819,8 +884,8 @@ export class RepoEngine {
     } else {
       callersNote = `imported by ${srcImporters.length} src modules (checked in RAM)`;
     }
-    const dts = info.exports_dts || '// (no exports)';
-    return `// FILE: ${rel} (${info.lines} lines; imports: ${imps}; ${callersNote})\n${dts}`;
+    const dts = info.exports_dts || `${cmt} (no exports)`;
+    return `${cmt} FILE: ${rel} (${info.lines} lines; imports: ${imps}; ${callersNote})\n${dts}`;
   }
 
   async compactRepoMap(idx = null, includeTests = false) {
@@ -836,6 +901,9 @@ export class RepoEngine {
   }
 
   static extractLocalImports(relFile, code) {
+    if (String(relFile || '').endsWith('.py')) {
+      return extractPythonImports(relFile, code, null);
+    }
     const out = [];
     const baseDir = path.posix.dirname(toPosix(relFile));
     const re = /(?:import|export)\b[^'"]*?from\s+['"](\.[^'"]+)['"]/g;
@@ -880,14 +948,24 @@ export class RepoEngine {
         const base = parts[parts.length - 1];
         if (parts.length >= 2 && ticketText.includes(parts.slice(-2).join('/'))) {
           score += 90;
-        } else if (ticketText.includes(`\`${base}\``) && !['index.ts', 'service.ts', 'handlers.ts'].includes(base)) {
+        } else if (
+          ticketText.includes(`\`${base}\``) &&
+          !['index.ts', 'index.js', 'index.mjs', 'service.ts', 'handlers.ts', '__init__.py'].includes(base)
+        ) {
           score += 55;
         }
       }
       const dts = info.exports_dts || '';
-      for (const sm of dts.matchAll(EXPORT_SYM_RE)) {
-        const sym = sm[1];
-        if (sym.length >= 5 && words.has(sym)) score += 50;
+      if (rel.endsWith('.py')) {
+        for (const sm of dts.matchAll(PY_EXPORT_SYM_RE)) {
+          const sym = sm[1] || sm[2];
+          if (sym && sym.length >= 5 && words.has(sym)) score += 50;
+        }
+      } else {
+        for (const sm of dts.matchAll(EXPORT_SYM_RE)) {
+          const sym = sm[1];
+          if (sym.length >= 5 && words.has(sym)) score += 50;
+        }
       }
       if (score > 0) rawScores.set(rel, score);
       if (score >= 45) scored.push([score, rel]);
@@ -897,7 +975,23 @@ export class RepoEngine {
     let seeds = scored.slice(0, maxSeedFiles).map((x) => x[1]);
     if (seeds.length === 0) {
       seeds = allSrcKeys
-        .filter((rel) => ['contract', 'types.ts', 'cli.ts', 'gateway.ts', 'router.ts', 'index.ts'].some((k) => rel.includes(k)))
+        .filter((rel) =>
+          [
+            'contract',
+            'types.ts',
+            'cli.ts',
+            'gateway.ts',
+            'router.ts',
+            'index.ts',
+            'index.js',
+            'index.mjs',
+            'main.py',
+            'app.py',
+            'models.py',
+            'schemas.py',
+            '__init__.py',
+          ].some((k) => rel.includes(k))
+        )
         .slice(0, maxSeedFiles);
     }
 
@@ -909,7 +1003,13 @@ export class RepoEngine {
         for (const dep of locImps) selected.add(dep);
       } else {
         for (const dep of locImps) {
-          if (dep.includes('contract') || dep.endsWith('types.ts') || (rawScores.get(dep) || 0) > 0) {
+          if (
+            dep.includes('contract') ||
+            dep.endsWith('types.ts') ||
+            dep.endsWith('models.py') ||
+            dep.endsWith('schemas.py') ||
+            (rawScores.get(dep) || 0) > 0
+          ) {
             selected.add(dep);
           }
         }
@@ -942,8 +1042,9 @@ export class RepoEngine {
         .sort((a, b) => a[0].localeCompare(b[0]))
         .map(([d, c]) => `${d} (${c} files)`)
         .join(', ');
+      const cmt = allSrcKeys.length > 0 && allSrcKeys.every((k) => k.endsWith('.py')) ? '#' : '//';
       blocks.push(
-        `// UNTOUCHED REPO DIRECTORIES (${omitted.length} of ${allSrcKeys.length} src files omitted from prompt; still typechecked in RAM by check_overlay):\n//   ${dirSummary}`
+        `${cmt} UNTOUCHED REPO DIRECTORIES (${omitted.length} of ${allSrcKeys.length} src files omitted from prompt; still typechecked in RAM by check_overlay):\n${cmt}   ${dirSummary}`
       );
     }
 
@@ -987,17 +1088,23 @@ export class RepoEngine {
         }
       }
 
-      // When slicing for an unindexed or brand-new test target (e.g. `tests/array/windowed.test.ts`),
+      // When slicing for an unindexed or brand-new test target (e.g. `tests/array/windowed.test.ts` or `tests/test_billing.py`),
       // infer its matching `src/...` subject module(s) by stem and surface 1 sibling test import header.
       if (isTestPath(t)) {
-        const noExt = t.replace(/\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|ts|js)$/i, '').replace(/\.(?:tsx|jsx|mts|cts|mjs|ts|js)$/i, '');
-        const relStem = noExt.replace(/^(?:tests?|__tests__|spec)\//i, '').replace(/\/__tests__\//i, '/');
+        const noExt = t
+          .replace(/\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|ts|js)$/i, '')
+          .replace(/\.(?:tsx|jsx|mts|cts|mjs|ts|js|py)$/i, '');
+        const relStem = noExt
+          .replace(/^(?:tests?|__tests__|spec)\//i, '')
+          .replace(/\/__tests__\//i, '/')
+          .replace(/(?:^|\/)test_([A-Za-z0-9_]+)$/i, (m, s) => (m.startsWith('/') ? `/${s}` : s))
+          .replace(/_test$/i, '');
         const baseStem = path.posix.basename(relStem);
         const exactMatches = [];
         const baseMatches = [];
         for (const cand of Object.keys(knownMap)) {
           if (isTestPath(cand) || isAmbientShim(cand) || knownMap[cand] === null) continue;
-          const candNoExt = cand.replace(/\.(?:tsx|jsx|mts|cts|mjs|ts|js)$/i, '');
+          const candNoExt = cand.replace(/\.(?:tsx|jsx|mts|cts|mjs|ts|js|py)$/i, '');
           if (candNoExt === relStem || candNoExt === `src/${relStem}` || candNoExt.endsWith(`/${relStem}`)) {
             exactMatches.push(cand);
           } else if (path.posix.basename(candNoExt) === baseStem) {
@@ -1019,7 +1126,10 @@ export class RepoEngine {
               const sibName = fs
                 .readdirSync(absDir)
                 .sort()
-                .find((f) => TEST_FILE_RE.test(f) && !f.endsWith('.d.ts'));
+                .find((f) => {
+                  const relCand = toPosix(path.join(sdir, f));
+                  return !f.endsWith('.d.ts') && (TEST_FILE_RE.test(f) || isPythonTestPath(relCand));
+                });
               if (sibName) {
                 foundSib = toPosix(path.join(sdir, sibName));
                 break;
@@ -1032,11 +1142,12 @@ export class RepoEngine {
               const headerLines = [];
               for (const ln of sibLines.slice(0, 14)) {
                 headerLines.push(ln);
-                if (/^\s*(?:describe|test|it)\s*\(/.test(ln)) break;
+                if (/^\s*(?:describe|test|it)\s*\(/.test(ln) || /^\s*(?:def\s+test_|class\s+Test)/.test(ln)) break;
               }
               const preview = headerLines.join('\n').trim();
               if (preview) {
-                siblingTestHints.push(`// --- SIBLING TEST IMPORT CONVENTION (${foundSib}) ---\n${preview}`);
+                const cmt = foundSib.endsWith('.py') ? '#' : '//';
+                siblingTestHints.push(`${cmt} --- SIBLING TEST IMPORT CONVENTION (${foundSib}) ---\n${preview}`);
               }
             } catch {}
           }
@@ -1062,19 +1173,22 @@ export class RepoEngine {
     const repoDtsBlocks = [];
     for (const rel of allRelevant) {
       if (rel in stubs) {
+        const cmt = rel.endsWith('.py') ? '#' : '//';
         const roleTag = targets.includes(rel) ? 'TARGET STUB' : '1-HOP NEIGHBOR STUB';
-        stubBlocks.push(`// === LOCKED ${roleTag}: ${rel} ===\n${String(stubs[rel]).trimEnd()}`);
+        stubBlocks.push(`${cmt} === LOCKED ${roleTag}: ${rel} ===\n${String(stubs[rel]).trimEnd()}`);
       } else if (rel in files && !isTestPath(rel) && !isAmbientShim(rel)) {
         repoDtsBlocks.push(this.formatDtsBlock(rel, files[rel]));
       }
     }
 
+    const allPy = targets.length > 0 && targets.every((t) => t.endsWith('.py'));
+    const secCmt = allPy ? '#' : '//';
     const sections = [];
     if (siblingTestHints.length > 0) {
       sections.push(Array.from(new Set(siblingTestHints)).join('\n\n'));
     }
     if (repoDtsBlocks.length > 0) {
-      sections.push('// --- 1-HOP EXISTING REPO `.d.ts` NEIGHBORHOOD ---\n' + repoDtsBlocks.join('\n\n'));
+      sections.push(`${secCmt} --- 1-HOP EXISTING REPO \`.d.ts\` NEIGHBORHOOD ---\n` + repoDtsBlocks.join('\n\n'));
     }
     if (stubBlocks.length > 0) {
       sections.push(stubBlocks.join('\n\n'));
@@ -1089,6 +1203,9 @@ export class RepoEngine {
   }
 
   static discoverTestFiles(rootDir) {
+    if (detectProjectStack(rootDir).adapter === 'python') {
+      return discoverPythonTestFiles(rootDir);
+    }
     const out = [];
     function walk(dir) {
       let entries;
@@ -1151,7 +1268,7 @@ export class RepoEngine {
     );
     const diskTests = RepoEngine.discoverTestFiles(this.repo).filter((t) => !deletedSet.has(t));
     const diskTestSet = new Set(diskTests);
-    const isTestExt = (r) => !r.endsWith('.d.ts') && (TEST_FILE_RE.test(r) || diskTestSet.has(r));
+    const isTestExt = (r) => !r.endsWith('.d.ts') && (TEST_FILE_RE.test(r) || isPythonTestPath(r) || diskTestSet.has(r));
 
     // Populate on-disk imports for unindexed test files & helpers (e.g. repos where tsconfig `"include": ["src"]` omits `test/`/`tests/`)
     const loadDiskImportsRecursive = (rel, depth = 0) => {
@@ -1230,6 +1347,17 @@ export class RepoEngine {
   }
 
   _execRunnerOnFiles(runner, stageDir, childEnv, loaderArgs, testFiles, timeoutMs, { runFullSuite = false } = {}) {
+    if (runner.kind === 'pytest' || runner.kind === 'unittest') {
+      return runPythonTestsInStage(stageDir, {
+        repoRoot: this.repo,
+        runner,
+        testFiles,
+        runFullSuite,
+        timeoutMs,
+        env: childEnv,
+      });
+    }
+
     const extraArgs = Array.isArray(runner.extraArgs) ? runner.extraArgs : [];
     const needsWinCmdShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(String(runner.bin || ''));
 
@@ -1339,6 +1467,8 @@ export class RepoEngine {
       skipTypecheck = false,
       timeoutMs = null,
       projects = null,
+      verifyUrls = false,
+      urlTimeoutMs = 8_000,
       allowEnvFiles = false,
     } = {}
   ) {
@@ -1402,6 +1532,39 @@ export class RepoEngine {
       }
     }
 
+    let urlCheck = null;
+    if (verifyUrls === true) {
+      urlCheck = await verifyOverlayUrls(cleanOverlay, { timeoutMs: urlTimeoutMs });
+      if (!urlCheck.ok) {
+        const brokenUrls = Array.isArray(urlCheck.broken_urls) ? urlCheck.broken_urls : [];
+        const elapsedS = Math.round(performance.now() - t0) / 1000;
+        recordRepoEvent(this.repo, 'staging.verified', {
+          ok: false,
+          error_code: SWARM_ERROR_CODES.TESTS_FAILED,
+          stage: 'url_verification',
+          broken_urls: brokenUrls.length,
+          url_checked_count: urlCheck.checked_count ?? 0,
+          elapsed_s: elapsedS,
+        });
+        return {
+          ok: false,
+          error_code: SWARM_ERROR_CODES.TESTS_FAILED,
+          stage: 'url_verification',
+          broken_urls: brokenUrls,
+          url_checked_count: urlCheck.checked_count ?? 0,
+          url_verification: urlCheck,
+          error: `${brokenUrls.length} unreachable URL(s) in overlay: ${formatBrokenUrlsSummary(brokenUrls)}`,
+          elapsed_s: elapsedS,
+          overlay_errors: [],
+          downstream_errors: [],
+          test_passed: 0,
+          test_failed: 0,
+          attributed_failures: [],
+        };
+      }
+    }
+
+    const stack = detectProjectStack(this.repo);
     const enclosingRoot = findEnclosingWorkspaceRoot(this.repo);
     const stageParent = resolveSameDeviceStageParent(this.repo, enclosingRoot);
     reapOrphanStagingDirs(stageParent);
@@ -1417,28 +1580,44 @@ export class RepoEngine {
         else if (st.isFile()) linkOrCopyFile(srcP, dstP);
       }
 
-      let nmSrc = null;
-      for (const candBase of [this.repo, path.resolve(this.repo, '..'), path.resolve(this.repo, '../..')]) {
-        const candNm = path.join(candBase, 'node_modules');
-        if (fs.existsSync(candNm)) {
-          nmSrc = candNm;
-          break;
+      if (stack.adapter === 'python') {
+        for (const venvDir of ['.venv', 'venv']) {
+          const srcVenv = path.join(this.repo, venvDir);
+          const dstVenv = path.join(stageDir, venvDir);
+          if (fs.existsSync(srcVenv) && !fs.existsSync(dstVenv)) {
+            try {
+              fs.symlinkSync(
+                fs.realpathSync(srcVenv),
+                dstVenv,
+                process.platform === 'win32' ? 'junction' : 'dir'
+              );
+            } catch {}
+          }
         }
-      }
-      if (!nmSrc) {
-        try {
-          const tsLib = resolveTsLib(this.repo);
-          nmSrc = path.resolve(path.dirname(tsLib), '../..');
-        } catch {
-          nmSrc = path.resolve(SELF_DIR, '../../../nano/selfhost/node_modules');
+      } else {
+        let nmSrc = null;
+        for (const candBase of [this.repo, path.resolve(this.repo, '..'), path.resolve(this.repo, '../..')]) {
+          const candNm = path.join(candBase, 'node_modules');
+          if (fs.existsSync(candNm)) {
+            nmSrc = candNm;
+            break;
+          }
         }
-      }
-      if (nmSrc && fs.existsSync(nmSrc)) {
-        fs.symlinkSync(
-          fs.realpathSync(nmSrc),
-          path.join(stageDir, 'node_modules'),
-          process.platform === 'win32' ? 'junction' : 'dir'
-        );
+        if (!nmSrc) {
+          try {
+            const tsLib = resolveTsLib(this.repo);
+            nmSrc = path.resolve(path.dirname(tsLib), '../..');
+          } catch {
+            nmSrc = path.resolve(SELF_DIR, '../../../nano/selfhost/node_modules');
+          }
+        }
+        if (nmSrc && fs.existsSync(nmSrc)) {
+          fs.symlinkSync(
+            fs.realpathSync(nmSrc),
+            path.join(stageDir, 'node_modules'),
+            process.platform === 'win32' ? 'junction' : 'dir'
+          );
+        }
       }
 
       // On fresh clones or CI checkouts lacking an untracked `.env`, seed disposable `stageDir/.env` from `.env.example`
@@ -1498,6 +1677,7 @@ export class RepoEngine {
           tests_total_files: allStageTests.length,
           verified_test_files: [],
           attributed_failures: [],
+          ...(verifyUrls === true && urlCheck ? { url_verification: urlCheck } : {}),
         };
       }
 
@@ -1508,27 +1688,31 @@ export class RepoEngine {
         childEnv.SWARM_TS_LIB_PATH = resolveTsLib(this.repo);
       } catch {}
 
-      const tsCfg = this._loadRepoTsConfig();
-      const needsNativeTsFallback =
-        (!Boolean(process.features?.typescript) || childEnv.SWARM_NO_NATIVE_TS === '1') &&
-        (chosenTests.some((f) => /\.(ts|mts|cts)$/.test(f)) ||
-          Object.keys(overlay || {}).some((f) => /\.(ts|mts|cts)$/.test(f)) ||
-          !tsCfg.synthesizedJs);
-      const useTsLoader =
-        runner.kind === 'node' &&
-        (chosenTests.some((f) => /\.(ts|tsx|mts|cts|jsx)$/.test(f)) ||
-          Object.keys(overlay || {}).some((f) => /\.(ts|tsx|mts|cts|jsx)$/.test(f)) ||
-          tsCfg.synthesizedJs ||
-          tsCfg.rules.length > 0 ||
-          tsCfg.compilerOptions.jsx !== undefined ||
-          needsNativeTsFallback);
-      const useAsyncRegister =
-        useTsLoader &&
-        (typeof (await import('node:module')).registerHooks !== 'function' ||
-          childEnv.SWARM_FORCE_ASYNC_REGISTER === '1');
-      const loaderArgs = useTsLoader
-        ? [...(useAsyncRegister ? ['--no-warnings'] : []), '--import', TS_LOADER_URL]
-        : [];
+      const isPythonRunner = runner.kind === 'pytest' || runner.kind === 'unittest';
+      let loaderArgs = [];
+      if (!isPythonRunner) {
+        const tsCfg = this._loadRepoTsConfig();
+        const needsNativeTsFallback =
+          (!Boolean(process.features?.typescript) || childEnv.SWARM_NO_NATIVE_TS === '1') &&
+          (chosenTests.some((f) => /\.(ts|mts|cts)$/.test(f)) ||
+            Object.keys(overlay || {}).some((f) => /\.(ts|mts|cts)$/.test(f)) ||
+            !tsCfg.synthesizedJs);
+        const useTsLoader =
+          runner.kind === 'node' &&
+          (chosenTests.some((f) => /\.(ts|tsx|mts|cts|jsx)$/.test(f)) ||
+            Object.keys(overlay || {}).some((f) => /\.(ts|tsx|mts|cts|jsx)$/.test(f)) ||
+            tsCfg.synthesizedJs ||
+            tsCfg.rules.length > 0 ||
+            tsCfg.compilerOptions.jsx !== undefined ||
+            needsNativeTsFallback);
+        const useAsyncRegister =
+          useTsLoader &&
+          (typeof (await import('node:module')).registerHooks !== 'function' ||
+            childEnv.SWARM_FORCE_ASYNC_REGISTER === '1');
+        loaderArgs = useTsLoader
+          ? [...(useAsyncRegister ? ['--no-warnings'] : []), '--import', TS_LOADER_URL]
+          : [];
+      }
 
       let runFullSuite = !testFiles && !selective;
       let runRes = this._execRunnerOnFiles(runner, stageDir, childEnv, loaderArgs, chosenTests, effectiveTimeoutMs, {
@@ -1554,7 +1738,9 @@ export class RepoEngine {
 
       const attributed = [];
       if (runRes.status !== 0 || runRes.failed > 0) {
-        const parsedFails = extractFailedTestFiles(runRes.out, chosenTests);
+        const parsedFails = isPythonRunner
+          ? extractFailedPythonTestFiles(runRes.out, chosenTests)
+          : extractFailedTestFiles(runRes.out, chosenTests);
         if (runRes.timedOut) {
           attributed.push({
             test_file: parsedFails[0] || '(suite-timeout)',
@@ -1616,7 +1802,8 @@ export class RepoEngine {
               errSnip = tr.out.trim().slice(-2500);
             }
 
-            const isActualTestSpec = (f) => f === tf || stageTestSet.has(f) || TEST_FILE_RE.test(f);
+            const isActualTestSpec = (f) =>
+              f === tf || stageTestSet.has(f) || TEST_FILE_RE.test(f) || isPythonTestPath(f);
             const direct = getImportsLazy(tf).filter((imp) => !isActualTestSpec(imp));
             const closure = [];
             const seen = new Set([tf]);
@@ -1676,6 +1863,7 @@ export class RepoEngine {
         tests_total_files: allStageTests.length,
         verified_test_files: ok ? chosenTests : [],
         attributed_failures: attributed,
+        ...(ok && verifyUrls === true && urlCheck ? { url_verification: urlCheck } : {}),
       };
     } finally {
       fs.rmSync(stageContainer, { recursive: true, force: true });
@@ -1745,6 +1933,8 @@ export class RepoEngine {
       timeoutMs = null,
       projects = null,
       priorVerification = null,
+      verifyUrls = false,
+      urlTimeoutMs = 8_000,
       allowDirty = false,
       allowStale = false,
       allowEnvFiles = false,
@@ -1875,14 +2065,49 @@ export class RepoEngine {
     if (priorVerification && priorVerification.ok && !testFiles) {
       const alreadySet = new Set(priorVerification.verified_test_files || []);
       const deletedSet = new Set(val.deletions);
-      const overlayTests = Object.keys(val.writes).filter((f) => !f.endsWith('.d.ts') && TEST_FILE_RE.test(f));
+      const overlayTests = Object.keys(val.writes).filter(
+        (f) => !f.endsWith('.d.ts') && (TEST_FILE_RE.test(f) || isPythonTestPath(f))
+      );
       const allExpected = Array.from(
         new Set([...RepoEngine.discoverTestFiles(this.repo).filter((f) => !deletedSet.has(f)), ...overlayTests])
       ).sort();
       const remaining = allExpected.filter((f) => !alreadySet.has(f));
 
       if (remaining.length === 0) {
-        baseResult = priorVerification;
+        let lateUrlPatch = {};
+        if (verifyUrls === true && !priorVerification.url_verification) {
+          const tUrl0 = performance.now();
+          const urlCheck = await verifyOverlayUrls(cleanOverlay, { timeoutMs: urlTimeoutMs });
+          if (!urlCheck.ok) {
+            const brokenUrls = Array.isArray(urlCheck.broken_urls) ? urlCheck.broken_urls : [];
+            const elapsedS = Math.round(performance.now() - tUrl0) / 1000;
+            recordRepoEvent(this.repo, 'staging.verified', {
+              ok: false,
+              error_code: SWARM_ERROR_CODES.TESTS_FAILED,
+              stage: 'url_verification',
+              broken_urls: brokenUrls.length,
+              url_checked_count: urlCheck.checked_count ?? 0,
+              elapsed_s: elapsedS,
+            });
+            return {
+              ok: false,
+              error_code: SWARM_ERROR_CODES.TESTS_FAILED,
+              stage: 'url_verification',
+              broken_urls: brokenUrls,
+              url_checked_count: urlCheck.checked_count ?? 0,
+              url_verification: urlCheck,
+              error: `${brokenUrls.length} unreachable URL(s) in overlay: ${formatBrokenUrlsSummary(brokenUrls)}`,
+              elapsed_s: elapsedS,
+              overlay_errors: [],
+              downstream_errors: [],
+              test_passed: 0,
+              test_failed: 0,
+              attributed_failures: [],
+            };
+          }
+          lateUrlPatch = { url_verification: urlCheck };
+        }
+        baseResult = { ...priorVerification, ...lateUrlPatch };
         extraFlags = { double_stage_skipped: true };
       } else {
         const restVer = await this.verifyInStaging(cleanOverlay, {
@@ -1890,11 +2115,14 @@ export class RepoEngine {
           skipTypecheck: true,
           timeoutMs,
           projects,
+          verifyUrls: Boolean(verifyUrls) && !priorVerification.url_verification,
+          urlTimeoutMs,
           allowEnvFiles,
         });
         if (!restVer.ok) return restVer;
         baseResult = {
           ...restVer,
+          ...(priorVerification.url_verification ? { url_verification: priorVerification.url_verification } : {}),
           test_passed: (priorVerification.test_passed || 0) + (restVer.test_passed || 0),
           tests_selected: allExpected.length,
           tests_total_files: allExpected.length,
@@ -1907,6 +2135,8 @@ export class RepoEngine {
         selective: Boolean(selective),
         timeoutMs,
         projects,
+        verifyUrls: Boolean(verifyUrls),
+        urlTimeoutMs,
         allowEnvFiles,
       });
       if (!ver.ok) return ver;
@@ -1977,79 +2207,136 @@ export class RepoEngine {
         : 'Upgrade to Node >= 20.10.0 (Node 22 LTS or 24 LTS recommended).',
     });
 
-    const cfgPath = path.join(this.repo, 'tsconfig.json');
-    const hasCfg = fs.existsSync(cfgPath);
-    let tsPath = null;
-    let tsVer = null;
-    try {
-      tsPath = resolveTsLib(this.repo);
-      const req = createRequire(import.meta.url);
-      tsVer = req(tsPath).version;
-    } catch {}
-
-    checks.push({
-      check: 'typescript_compiler',
-      ok: Boolean(tsPath),
-      detail: tsPath ? `TypeScript v${tsVer} (${tsPath})` : 'typescript not found in repo node_modules',
-      advice: tsPath
-        ? 'Resident Unix-socket daemon reuses this compiler in RAM for ~20-35 ms whole-repo typechecks.'
-        : 'Run `npm install -D typescript` (or `pnpm add -D typescript`) in the target repo before running waves.',
-    });
-
     const stack = detectProjectStack(this.repo);
-    const hasSubprojects = !stack.supported && stack.subprojects && stack.subprojects.length > 0;
-    checks.push({
-      check: 'project_stack',
-      ok: stack.supported,
-      detail: stack.supported
-        ? `Adapter '${stack.adapter}' (${stack.framework} · ${stack.language} · ${stack.config_file})`
-        : hasSubprojects
-          ? `Unsupported root (${stack.language}), found JS/TS subproject(s): ${stack.subprojects.map((s) => './' + s).join(', ')}`
-          : `Unsupported repository layout (${stack.language})`,
-      advice: stack.supported
-        ? stack.framework === 'vite'
-          ? 'Vite .js/.jsx zero-tsconfig apps, tsconfig.app.json references, and vite.config aliases run natively in RAM.'
-          : 'Full AST 1-hop slicing, RAM overlay checking, and copy-on-write test staging are active.'
-        : hasSubprojects
-          ? `Run 'npx swarm-repo doctor ./${stack.subprojects[0]}' and 'npx swarm-repo init ./${stack.subprojects[0]} --portable'.`
-          : 'swarm-repo targets TypeScript, JavaScript, Vite, and Next.js packages; run single or native subagents directly on pure Python, Go, Rust, or static HTML sites.',
-    });
-
-    const tsCfg = this._loadRepoTsConfig();
-    checks.push({
-      check: 'tsconfig',
-      ok: tsCfg.configOk,
-      detail: !tsCfg.configOk
-        ? `Invalid or unsupported config in ${this.repo}${tsCfg.configError ? ': ' + tsCfg.configError : ''}`
-        : tsCfg.synthesizedJs
-          ? `Synthesized in-memory allowJs/JSX config (${tsCfg.rules.length} vite/path alias rule(s); 0 files written to disk)`
-          : `Parsed ${stack.config_file} (${tsCfg.rules.length} path alias rule(s), jsx=${tsCfg.compilerOptions.jsx ?? 'none'})`,
-      advice: tsCfg.synthesizedJs
-        ? 'RAM daemon checks JS/JSX syntax plus broken relative/alias imports and missing named exports across all modules.'
-        : 'JSONC comments, tsconfig.app.json references, path aliases (@/*), and Next.js jsx:preserve work automatically.',
-    });
-
     let idx = null;
     let baseChk = null;
-    if (tsPath && tsCfg.configOk) {
-      idx = await this.index();
-      baseChk = await this.checkOverlay({});
+    let canRunSmoke = false;
+
+    if (stack.adapter === 'python') {
+      const pyInfo = findPythonExecutable(this.repo);
+      const pyBin = pyInfo?.bin || pyInfo?.path || null;
+      const pyVer = pyInfo?.version || 'unknown';
+      const pyOk = Boolean(pyInfo?.ok && pyBin);
+
       checks.push({
-        check: 'ram_daemon_index',
-        ok: Boolean(idx?.ok),
-        detail: `${idx.file_count} source/test files indexed in ${idx.elapsed_ms} ms`,
-        advice: '1-hop AST slicing keeps nanobot prompts ~3-4 KB regardless of total repository file count.',
+        check: 'python_runtime',
+        ok: pyOk,
+        detail: pyOk
+          ? `Python v${pyVer} (${pyBin})`
+          : `Python 3 interpreter not found${pyInfo?.error ? ': ' + pyInfo.error : ''}`,
+        advice: pyOk
+          ? 'Zero-pip Python stdlib ast indexer and RAM overlay link/syntax checker use this interpreter.'
+          : 'Install Python >= 3.9 (or create .venv/bin/python) before running Python waves.',
       });
+
+      const hasMixedSubprojects = Array.isArray(stack.subprojects) && stack.subprojects.length > 0;
       checks.push({
-        check: 'baseline_typecheck',
-        ok: Boolean(baseChk?.ok),
-        detail: baseChk?.ok
-          ? `0 baseline ${tsCfg.synthesizedJs ? 'syntax or module-link' : 'TypeScript'} errors (${baseChk.elapsed_ms} ms)`
-          : `${new Set((baseChk?.downstream_errors || []).map((e) => e.file)).size} pre-existing file(s) with errors (${(baseChk?.downstream_errors || []).length} diagnostic(s))`,
-        advice: baseChk?.ok
-          ? 'Clean baseline ensures any downstream error during a wave reflects the new change.'
-          : 'Pre-existing errors in untouched files are baseline-filtered during waves so unrelated tasks still ship cleanly.',
+        check: 'project_stack',
+        ok: Boolean(stack.supported),
+        detail: `Adapter '${stack.adapter}' (${stack.framework} · ${stack.language}${stack.config_file ? ' · ' + stack.config_file : ''})`,
+        advice: hasMixedSubprojects
+          ? `Mixed full-stack repo: Python waves run at '.' and JS/TS frontend waves can also target ${stack.subprojects.map((s) => './' + s).join(', ')}.`
+          : 'Zero-pip Python stdlib ast 1-hop slicing, RAM import/symbol checking, and copy-on-write pytest/unittest staging are active.',
       });
+
+      if (pyOk && stack.supported) {
+        idx = await this.index();
+        baseChk = await this.checkOverlay({});
+        checks.push({
+          check: 'ram_daemon_index',
+          ok: Boolean(idx?.ok),
+          detail: `${idx?.file_count ?? 0} source/test files indexed in ${idx?.elapsed_ms ?? 0} ms`,
+          advice: '1-hop Python AST signature slicing keeps nanobot prompts ~3-4 KB regardless of total repository file count.',
+        });
+        const baseDiagnostics = [...(baseChk?.overlay_errors || []), ...(baseChk?.downstream_errors || [])];
+        checks.push({
+          check: 'baseline_typecheck',
+          ok: Boolean(baseChk?.ok),
+          detail: baseChk?.ok
+            ? `0 baseline Python AST or module-link errors (${baseChk.elapsed_ms} ms)`
+            : `${new Set(baseDiagnostics.map((e) => e.file)).size} pre-existing file(s) with errors (${baseDiagnostics.length} diagnostic(s))`,
+          advice: baseChk?.ok
+            ? 'Clean baseline ensures any downstream error during a wave reflects the new change.'
+            : 'Pre-existing errors in untouched files are baseline-filtered during waves so unrelated tasks still ship cleanly.',
+        });
+        canRunSmoke = true;
+      }
+    } else {
+      let tsPath = null;
+      let tsVer = null;
+      try {
+        tsPath = resolveTsLib(this.repo);
+        const req = createRequire(import.meta.url);
+        tsVer = req(tsPath).version;
+      } catch {}
+
+      checks.push({
+        check: 'typescript_compiler',
+        ok: Boolean(tsPath),
+        detail: tsPath ? `TypeScript v${tsVer} (${tsPath})` : 'typescript not found in repo node_modules',
+        advice: tsPath
+          ? 'Resident Unix-socket daemon reuses this compiler in RAM for ~20-35 ms whole-repo typechecks.'
+          : 'Run `npm install -D typescript` (or `pnpm add -D typescript`) in the target repo before running waves.',
+      });
+
+      const hasSubprojects = !stack.supported && stack.subprojects && stack.subprojects.length > 0;
+      checks.push({
+        check: 'project_stack',
+        ok: stack.supported,
+        detail: stack.supported
+          ? `Adapter '${stack.adapter}' (${stack.framework} · ${stack.language} · ${stack.config_file})`
+          : hasSubprojects
+            ? `Unsupported root (${stack.language}), found JS/TS subproject(s): ${stack.subprojects.map((s) => './' + s).join(', ')}`
+            : `Unsupported repository layout (${stack.language})`,
+        advice: stack.supported
+          ? stack.framework === 'vanilla-esm'
+            ? 'Zero-config browser ES modules (.js/.mjs) check syntax, imports, and named exports in memory with 0 config files on disk.'
+            : stack.framework === 'vite'
+              ? 'Vite .js/.jsx zero-tsconfig apps, tsconfig.app.json references, and vite.config aliases run natively in RAM.'
+              : 'Full AST 1-hop slicing, RAM overlay checking, and copy-on-write test staging are active.'
+          : hasSubprojects
+            ? `Run 'npx swarm-repo doctor ./${stack.subprojects[0]}' and 'npx swarm-repo init ./${stack.subprojects[0]} --portable'.`
+            : 'swarm-repo targets TypeScript, JavaScript, Vite, Next.js, Vanilla ESM, and Python packages; run single or native subagents directly on Go, Rust, or pure static HTML sites.',
+      });
+
+      const tsCfg = this._loadRepoTsConfig();
+      checks.push({
+        check: 'tsconfig',
+        ok: tsCfg.configOk,
+        detail: !tsCfg.configOk
+          ? `Invalid or unsupported config in ${this.repo}${tsCfg.configError ? ': ' + tsCfg.configError : ''}`
+          : tsCfg.synthesizedJs
+            ? `Synthesized in-memory allowJs/JSX config (${tsCfg.rules.length} vite/path alias rule(s); 0 files written to disk)`
+            : `Parsed ${stack.config_file} (${tsCfg.rules.length} path alias rule(s), jsx=${tsCfg.compilerOptions.jsx ?? 'none'})`,
+        advice:
+          stack.framework === 'vanilla-esm'
+            ? 'Zero-config browser ES modules (.js/.mjs) check syntax, imports, and named exports in memory with 0 config files on disk.'
+            : tsCfg.synthesizedJs
+              ? 'RAM daemon checks JS/JSX syntax plus broken relative/alias imports and missing named exports across all modules.'
+              : 'JSONC comments, tsconfig.app.json references, path aliases (@/*), and Next.js jsx:preserve work automatically.',
+      });
+
+      if (tsPath && tsCfg.configOk) {
+        idx = await this.index();
+        baseChk = await this.checkOverlay({});
+        checks.push({
+          check: 'ram_daemon_index',
+          ok: Boolean(idx?.ok),
+          detail: `${idx.file_count} source/test files indexed in ${idx.elapsed_ms} ms`,
+          advice: '1-hop AST slicing keeps nanobot prompts ~3-4 KB regardless of total repository file count.',
+        });
+        checks.push({
+          check: 'baseline_typecheck',
+          ok: Boolean(baseChk?.ok),
+          detail: baseChk?.ok
+            ? `0 baseline ${tsCfg.synthesizedJs ? 'syntax or module-link' : 'TypeScript'} errors (${baseChk.elapsed_ms} ms)`
+            : `${new Set((baseChk?.downstream_errors || []).map((e) => e.file)).size} pre-existing file(s) with errors (${(baseChk?.downstream_errors || []).length} diagnostic(s))`,
+          advice: baseChk?.ok
+            ? 'Clean baseline ensures any downstream error during a wave reflects the new change.'
+            : 'Pre-existing errors in untouched files are baseline-filtered during waves so unrelated tasks still ship cleanly.',
+        });
+        canRunSmoke = true;
+      }
     }
 
     const runner = this.detectTestRunner(this.repo, { projects });
@@ -2064,20 +2351,24 @@ export class RepoEngine {
       advice:
         testFiles.length > 0
           ? `Wave 3 staging runs '${runner.kind}'${extraDetail} automatically and isolates failures in one pass.`
-          : 'No existing *.test.ts/*.spec.tsx suites found; Wave 2 nanobots will still generate and verify new spec tests.',
+          : stack.adapter === 'python'
+            ? 'No existing test_*.py/*_test.py suites found; Wave 2 nanobots will still generate and verify new Python tests.'
+            : 'No existing *.test.ts/*.spec.tsx suites found; Wave 2 nanobots will still generate and verify new spec tests.',
     });
 
-    if (smoke && testFiles.length > 0 && tsPath && tsCfg.configOk) {
-      const nonBrowserUnit =
-        testFiles.find(
-          (f) => !/(?:^|\/)(?:harness|e2e|storybook)\//i.test(f) && /\.(ts|js|mts|mjs|cjs)$/i.test(f)
-        ) ||
-        testFiles.find((f) => /\.(ts|js|mts|mjs|cjs)$/i.test(f)) ||
-        testFiles[0];
+    if (smoke && testFiles.length > 0 && canRunSmoke) {
+      const smokeTarget =
+        stack.adapter === 'python'
+          ? testFiles[0]
+          : testFiles.find(
+              (f) => !/(?:^|\/)(?:harness|e2e|storybook)\//i.test(f) && /\.(ts|js|mts|mjs|cjs)$/i.test(f)
+            ) ||
+            testFiles.find((f) => /\.(ts|js|mts|mjs|cjs)$/i.test(f)) ||
+            testFiles[0];
       const smokeVer = await this.verifyInStaging(
         {},
         {
-          testFiles: [nonBrowserUnit],
+          testFiles: [smokeTarget],
           skipTypecheck: true,
           timeoutMs: timeoutMs ?? 60_000,
           projects,
@@ -2089,10 +2380,10 @@ export class RepoEngine {
         check: 'runner_smoke',
         ok: Boolean(smokeVer.ok),
         detail: smokeVer.ok
-          ? `Executed '${nonBrowserUnit}' cleanly via '${runner.kind}' (${smokeVer.elapsed_s} s)`
+          ? `Executed '${smokeTarget}' cleanly via '${runner.kind}' (${smokeVer.elapsed_s} s)`
           : needsPlaywright
-            ? `Browser test '${nonBrowserUnit}' requires Playwright browsers (run 'npx playwright install')`
-            : `Smoke test '${nonBrowserUnit}' failed in '${runner.kind}': ${errSnip.slice(-220).replace(/\s+/g, ' ')}`,
+            ? `Browser test '${smokeTarget}' requires Playwright browsers (run 'npx playwright install')`
+            : `Smoke test '${smokeTarget}' failed in '${runner.kind}': ${errSnip.slice(-220).replace(/\s+/g, ' ')}`,
         advice: smokeVer.ok
           ? 'Copy-on-write staging verified end-to-end test execution with 0 working-tree writes.'
           : needsPlaywright
@@ -2117,7 +2408,7 @@ export class RepoEngine {
       advice:
         enclosingRoot !== realRepo
           ? 'Parent workspace siblings (e.g. ../supabase, ../fixtures, ../scripts) are symlink-mirrored automatically in staging.'
-          : 'Build caches (.next, .turbo, dist, coverage) are skipped automatically so staging stays sub-50 ms.',
+          : 'Build caches (.next, .turbo, dist, coverage, .venv, __pycache__) are skipped automatically so staging stays sub-50 ms.',
     });
 
     const hasApiKey = Boolean(
@@ -2132,8 +2423,12 @@ export class RepoEngine {
       advice: 'Use `swarm-repo init` to register the stdio MCP server in .mcp.json with portable team-safe commands.',
     });
 
+    const requiredChecks =
+      stack.adapter === 'python'
+        ? ['node_runtime', 'python_runtime', 'project_stack']
+        : ['node_runtime', 'typescript_compiler', 'project_stack', 'tsconfig'];
     const hardOk = checks
-      .filter((c) => ['node_runtime', 'typescript_compiler', 'project_stack', 'tsconfig'].includes(c.check))
+      .filter((c) => requiredChecks.includes(c.check))
       .every((c) => c.ok);
 
     return {

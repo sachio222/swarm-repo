@@ -1,11 +1,13 @@
 #!/usr/bin/env node
-// Resident TypeScript + JavaScript/JSX (Vite & Next.js) AST indexer, virtual-filesystem RAM overlay checker,
-// and multi-session `tx_id` transaction store (`swarm-repo` v1.5).
+// Resident TypeScript, JavaScript/JSX (Vite, Next.js & Vanilla ESM), and Python AST indexer,
+// virtual-filesystem RAM overlay checker, and multi-session `tx_id` + sub-file shard transaction store (`swarm-repo` v1.7.0).
 // Supports:
 //   - Standard `tsconfig.json` (including JSONC comments & `extends`)
 //   - Vite solution-style `tsconfig.json` (`"files": []`, `"references": [{ "path": "./tsconfig.app.json" }]`)
-//   - Zero-`tsconfig.json` Vite / React / Node `.js` & `.jsx` repositories (synthesized in-memory `allowJs` AST graph + link checker)
+//   - Zero-`tsconfig.json` Vite / React / Vanilla ESM / Node `.js`, `.mjs` & `.jsx` repositories (synthesized in-memory `allowJs` AST graph + link checker)
 //   - `vite.config.{ts,mts,js,mjs}` `resolve.alias` mappings
+//   - First-class zero-pip Python stdlib `ast` indexing & RAM overlay checking (`adapter === 'python'`)
+//   - Lock-free sub-file keyed shards (`txShard` + durable `txstore.json` + zero-conflict `txCompose` shard auto-merge)
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -14,8 +16,9 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { extractViteConfigPaths } from './adapters.mjs';
+import { detectProjectStack, extractViteConfigPaths } from './adapters.mjs';
 import {
+  MAX_OVERLAY_FILE_BYTES,
   MAX_RPC_FRAME_BYTES,
   SWARM_ERROR_CODES,
   isDeleteTombstone,
@@ -23,6 +26,8 @@ import {
   withFileLock,
 } from './contracts.mjs';
 import { getRepoRuntimeDir, recordRepoEvent, writeJsonAtomic } from './observability.mjs';
+import { checkPythonOverlay, indexPythonRepo } from './python_adapter.mjs';
+import { assembleShardedContent } from './shards.mjs';
 
 const SELF_PATH = fileURLToPath(import.meta.url);
 const SELF_DIR = path.dirname(SELF_PATH);
@@ -54,6 +59,9 @@ const WALK_SKIP_DIRS = new Set([
   '.staging',
   '.swarm-repo',
   'deprecated',
+  '__pycache__',
+  '.venv',
+  'venv',
 ]);
 
 const validatedTsLibCache = new Map();
@@ -194,6 +202,7 @@ function walkSourceFilesForSynthesizedConfig(repoRoot) {
   }
 
   for (const r of rootsToWalk) {
+    if (!fs.existsSync(r)) continue;
     if (fs.statSync(r).isDirectory()) walk(r);
     else if (CODE_EXT_RE.test(r)) out.push(path.resolve(r));
   }
@@ -224,12 +233,23 @@ export function createRepoDaemonEngine(realTsLib) {
         for (const [rel, meta] of entry.files.entries()) {
           filesObj[rel] = meta;
         }
+        const shardsObj = {};
+        if (entry.shards instanceof Map) {
+          for (const [rel, bucket] of entry.shards.entries()) {
+            shardsObj[rel] = {
+              baseContent: bucket.baseContent ?? null,
+              options: bucket.options && typeof bucket.options === 'object' ? bucket.options : {},
+              entries: bucket.entries && typeof bucket.entries === 'object' ? bucket.entries : {},
+            };
+          }
+        }
         serial[id] = {
           version: entry.version || 1,
           state: entry.state || 'OPEN',
           createdAtMs: entry.createdAtMs || entry.updatedAtMs,
           updatedAtMs: entry.updatedAtMs,
           files: filesObj,
+          shards: shardsObj,
         };
       }
       writeJsonAtomic(txStoreDiskPath(repoRoot), { version: 1, saved_at_ms: Date.now(), transactions: serial });
@@ -255,12 +275,23 @@ export function createRepoDaemonEngine(realTsLib) {
             for (const [rel, meta] of Object.entries(item.files || {})) {
               fmap.set(rel, meta);
             }
+            const smap = new Map();
+            for (const [rel, bucket] of Object.entries(item.shards || {})) {
+              if (bucket && typeof bucket === 'object') {
+                smap.set(rel, {
+                  baseContent: bucket.baseContent ?? null,
+                  options: bucket.options && typeof bucket.options === 'object' ? { ...bucket.options } : {},
+                  entries: bucket.entries && typeof bucket.entries === 'object' ? { ...bucket.entries } : {},
+                });
+              }
+            }
             m.set(id, {
               version: Number(item.version || 1),
               state: String(item.state || 'OPEN'),
               createdAtMs: Number(item.createdAtMs || now),
               updatedAtMs: Number(item.updatedAtMs || now),
               files: fmap,
+              shards: smap,
             });
           }
         } catch {}
@@ -385,7 +416,7 @@ export function createRepoDaemonEngine(realTsLib) {
       };
     }
 
-    // Zero-tsconfig Vite / React / Node JS+JSX mode: synthesize an in-memory `allowJs` compiler configuration
+    // Zero-tsconfig Vite / React / Vanilla ESM / Node JS+JSX mode: synthesize an in-memory `allowJs` compiler configuration
     const discovered = walkSourceFilesForSynthesizedConfig(repoRoot);
     const fileSet = new Set(discovered);
     for (const ovAbs of extraOverlayAbsPaths) {
@@ -395,12 +426,12 @@ export function createRepoDaemonEngine(realTsLib) {
       for (const delAbs of deletedAbsSet) fileSet.delete(delAbs);
     }
     const synthOptions = {
-      target: ts.ScriptTarget.ES2023,
+      target: ts.ScriptTarget.ES2022,
       module: ts.ModuleKind.ESNext,
       moduleResolution: ts.ModuleResolutionKind.Bundler,
       allowJs: true,
       checkJs: false,
-      jsx: ts.JsxEmit.ReactJSX,
+      jsx: ts.JsxEmit.Preserve,
       noEmit: true,
       skipLibCheck: true,
       baseUrl: repoRoot,
@@ -531,7 +562,7 @@ export function createRepoDaemonEngine(realTsLib) {
   }
 
   /**
-   * Compact AST export signature extractor for both `.ts`/`.tsx` fallback and `.js`/`.jsx` Vite modules.
+   * Compact AST export signature extractor for both `.ts`/`.tsx` fallback and `.js`/`.mjs`/`.jsx` modules.
    * Never dumps multi-hundred-line array literals or React JSX component bodies into `.d.ts` prompt slices!
    */
   function extractExportHeaderFallback(sf) {
@@ -616,7 +647,7 @@ export function createRepoDaemonEngine(realTsLib) {
 
   /**
    * Collects the exact set of exported symbol names for an AST SourceFile so `checkOverlay` & `discoverBlastRadius`
-   * detect broken named/default imports across untyped `.js` & `.jsx` Vite files in ~5 ms of RAM!
+   * detect broken named/default imports across untyped `.js`, `.mjs` & `.jsx` modules in ~5 ms of RAM!
    */
   function collectExportedSymbols(sf) {
     const names = new Set();
@@ -719,6 +750,9 @@ export function createRepoDaemonEngine(realTsLib) {
   function indexRepo(repoArg) {
     const t0 = performance.now();
     const repoRoot = path.resolve(repoArg);
+    const stack = detectProjectStack(repoRoot);
+    if (stack.adapter === 'python') return indexPythonRepo(repoRoot);
+
     const { options, fileNames, synthesizedJsMode } = parseRepoConfig(repoRoot);
     const dtsOpts = synthesizedJsMode
       ? { ...options, noEmit: true }
@@ -858,7 +892,7 @@ export function createRepoDaemonEngine(realTsLib) {
     };
   }
 
-const NODE_TEST_AMBIENT_DTS = `
+  const NODE_TEST_AMBIENT_DTS = `
 declare module 'node:test' {
   export interface TestContext {
     readonly name: string;
@@ -989,7 +1023,7 @@ declare const process: {
 };
 `.trimStart();
 
-const TEST_GLOBALS_AMBIENT_DTS = `
+  const TEST_GLOBALS_AMBIENT_DTS = `
 declare function describe(name: string | number | Function, fn: () => void | Promise<void>): void;
 declare namespace describe {
   var skip: typeof describe;
@@ -1026,36 +1060,39 @@ declare const vi: Record<string, any>;
 declare const jest: Record<string, any>;
 `.trimStart();
 
-function repoUsesAmbientTestGlobals(repoRoot) {
-  for (const cfg of ['vitest.config.ts', 'vitest.config.mts', 'vitest.config.js', 'vitest.config.mjs', 'vite.config.ts', 'vite.config.js', 'vite.config.mjs']) {
-    const p = path.join(repoRoot, cfg);
-    if (fs.existsSync(p)) {
-      try {
-        if (/\bglobals\s*:\s*true\b/.test(fs.readFileSync(p, 'utf8'))) return true;
-      } catch {}
+  function repoUsesAmbientTestGlobals(repoRoot) {
+    for (const cfg of ['vitest.config.ts', 'vitest.config.mts', 'vitest.config.js', 'vitest.config.mjs', 'vite.config.ts', 'vite.config.js', 'vite.config.mjs']) {
+      const p = path.join(repoRoot, cfg);
+      if (fs.existsSync(p)) {
+        try {
+          if (/\bglobals\s*:\s*true\b/.test(fs.readFileSync(p, 'utf8'))) return true;
+        } catch {}
+      }
     }
+    for (const jcfg of ['jest.config.ts', 'jest.config.js', 'jest.config.mjs', 'jest.config.cjs', 'jest.config.json']) {
+      if (fs.existsSync(path.join(repoRoot, jcfg))) return true;
+    }
+    return false;
   }
-  for (const jcfg of ['jest.config.ts', 'jest.config.js', 'jest.config.mjs', 'jest.config.cjs', 'jest.config.json']) {
-    if (fs.existsSync(path.join(repoRoot, jcfg))) return true;
-  }
-  return false;
-}
 
-function hasTypesNode(repoRoot) {
-  let cur = repoRoot;
-  for (let i = 0; i < 6; i++) {
-    if (fs.existsSync(path.join(cur, 'node_modules', '@types', 'node', 'package.json'))) return true;
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
+  function hasTypesNode(repoRoot) {
+    let cur = repoRoot;
+    for (let i = 0; i < 6; i++) {
+      if (fs.existsSync(path.join(cur, 'node_modules', '@types', 'node', 'package.json'))) return true;
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    return false;
   }
-  return false;
-}
 
   function checkOverlay(repoArg, overlayObj) {
     const t0 = performance.now();
     const repoRoot = path.resolve(repoArg);
     const realRepo = fs.existsSync(repoRoot) ? fs.realpathSync(repoRoot) : repoRoot;
+    const stack = detectProjectStack(realRepo);
+    if (stack.adapter === 'python') return checkPythonOverlay(realRepo, overlayObj);
+
     const val = normalizeAndValidateOverlay(realRepo, overlayObj);
     if (!val.ok) {
       return {
@@ -1141,7 +1178,7 @@ function hasTypesNode(repoRoot) {
         }
       }
     } else {
-      // Zero-tsconfig Vite / JS+JSX mode:
+      // Zero-tsconfig Vite / Vanilla ESM / JS+JSX mode:
       // 1. Run 100% of AST + JSX syntax diagnostics across all `.js`, `.jsx`, `.mjs`, `.ts`, `.tsx` files
       // 2. Run in-memory module resolution & named-export linkage verification across all repo files!
       const exportSymbolCache = new Map();
@@ -1198,7 +1235,7 @@ function hasTypesNode(repoRoot) {
               continue;
             }
 
-            // Verify imported named/default bindings exist on target module (enables `discoverBlastRadius` on `.js`/`.jsx`!)
+            // Verify imported named/default bindings exist on target module (enables `discoverBlastRadius` on `.js`/`.mjs`/`.jsx`!)
             const expInfo = getExportsForAbs(targetAbs);
             if (!expInfo || expInfo.isCommonJs || expInfo.hasWildcard) continue;
 
@@ -1280,6 +1317,45 @@ function hasTypesNode(repoRoot) {
     return stale;
   }
 
+  function hasCrossTxFileConflict(entry, otherEntry, rel) {
+    if (!entry.files.has(rel) || !otherEntry.files.has(rel)) return false;
+    const bothSharded =
+      entry.shards instanceof Map &&
+      otherEntry.shards instanceof Map &&
+      entry.shards.has(rel) &&
+      otherEntry.shards.has(rel);
+    if (bothSharded) {
+      const b1 = entry.shards.get(rel);
+      const b2 = otherEntry.shards.get(rel);
+      const e1 = b1?.entries || {};
+      const e2 = b2?.entries || {};
+      for (const [k, v1] of Object.entries(e1)) {
+        if (Object.prototype.hasOwnProperty.call(e2, k)) {
+          if (JSON.stringify(v1) !== JSON.stringify(e2[k])) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    const meta = entry.files.get(rel);
+    const om = otherEntry.files.get(rel);
+    return om.content !== meta.content || Boolean(om.deleted) !== Boolean(meta.deleted);
+  }
+
+  function computeCrossTxConflicts(txs, txId, entry) {
+    const conflicts = [];
+    for (const [otherId, otherEntry] of txs.entries()) {
+      if (otherId === txId) continue;
+      for (const rel of entry.files.keys()) {
+        if (hasCrossTxFileConflict(entry, otherEntry, rel)) {
+          conflicts.push({ other_tx_id: otherId, tx_id: otherId, file: rel });
+        }
+      }
+    }
+    return conflicts;
+  }
+
   function txPut(repoArg, txId, overlayObj, check = true, { expectedVersion = null } = {}) {
     const t0 = performance.now();
     const rawRepo = path.resolve(repoArg);
@@ -1314,8 +1390,17 @@ function hasTypesNode(repoRoot) {
     }
 
     if (!entry) {
-      entry = { version: 0, state: 'OPEN', createdAtMs: Date.now(), updatedAtMs: Date.now(), files: new Map() };
+      entry = {
+        version: 0,
+        state: 'OPEN',
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now(),
+        files: new Map(),
+        shards: new Map(),
+      };
       txs.set(txId, entry);
+    } else if (!(entry.shards instanceof Map)) {
+      entry.shards = new Map();
     }
     entry.version += 1;
     entry.updatedAtMs = Date.now();
@@ -1325,6 +1410,7 @@ function hasTypesNode(repoRoot) {
       const diskExists = fs.existsSync(abs) && fs.statSync(abs).isFile();
       const prevMeta = entry.files.get(rel);
       const baseHash = prevMeta ? prevMeta.baseHash : diskExists ? fnv1aHex(fs.readFileSync(abs, 'utf8')) : null;
+      entry.shards.delete(rel);
 
       if (normContent === null) {
         // Tombstone deletion: if file exists on disk, retain explicit tombstone so RAM host masks it as deleted!
@@ -1338,19 +1424,7 @@ function hasTypesNode(repoRoot) {
       }
     }
 
-    const crossTxConflicts = [];
-    for (const [otherId, otherEntry] of txs.entries()) {
-      if (otherId === txId) continue;
-      for (const [rel, meta] of entry.files.entries()) {
-        if (otherEntry.files.has(rel)) {
-          const om = otherEntry.files.get(rel);
-          if (om.content !== meta.content || Boolean(om.deleted) !== Boolean(meta.deleted)) {
-            crossTxConflicts.push({ other_tx_id: otherId, tx_id: otherId, file: rel });
-          }
-        }
-      }
-    }
-
+    const crossTxConflicts = computeCrossTxConflicts(txs, txId, entry);
     const staleDiskConflicts = computeStaleDiskConflicts(repoRoot, entry);
 
     const mergedOverlay = {};
@@ -1396,14 +1470,196 @@ function hasTypesNode(repoRoot) {
     };
   }
 
+  function txShard(
+    repoArg,
+    txId,
+    { target, shardKey, value, options = {}, check = true, expectedVersion = null } = {}
+  ) {
+    const t0 = performance.now();
+    const rawRepo = path.resolve(repoArg);
+    const repoRoot = fs.existsSync(rawRepo) ? fs.realpathSync(rawRepo) : rawRepo;
+    const rawTarget = typeof target === 'string' ? target : String(target ?? '');
+    const val = normalizeAndValidateOverlay(repoRoot, { [rawTarget]: '' });
+    if (!val.ok) {
+      return { ...val, tx_id: txId, elapsed_ms: Math.round((performance.now() - t0) * 10) / 10 };
+    }
+    const rel = Object.keys(val.normalized)[0];
+
+    if (typeof shardKey !== 'string' || shardKey.trim().length === 0) {
+      return {
+        ok: false,
+        error_code: SWARM_ERROR_CODES.OUTPUT_PARSE,
+        stage: 'contract_validation',
+        tx_id: txId,
+        target: rel,
+        error: 'txShard requires a non-empty string shardKey.',
+        elapsed_ms: Math.round((performance.now() - t0) * 10) / 10,
+      };
+    }
+
+    const txs = getRepoTxs(repoRoot);
+    let entry = txs.get(txId);
+    const curVer = entry ? entry.version : 0;
+
+    if (expectedVersion !== null && expectedVersion !== undefined && curVer !== Number(expectedVersion)) {
+      recordRepoEvent(repoRoot, 'tx.cas_rejected', {
+        ok: false,
+        error_code: SWARM_ERROR_CODES.TX_CAS_MISMATCH,
+        tx_id: txId,
+        expected_version: Number(expectedVersion),
+        actual_version: curVer,
+      });
+      return {
+        ok: false,
+        error_code: SWARM_ERROR_CODES.TX_CAS_MISMATCH,
+        stage: 'tx_cas',
+        tx_id: txId,
+        expected_version: Number(expectedVersion),
+        actual_version: curVer,
+        error: `Compare-and-swap conflict on tx '${txId}': expected version ${expectedVersion}, actual version is ${curVer}. Re-read tx state before retrying.`,
+        elapsed_ms: Math.round((performance.now() - t0) * 10) / 10,
+      };
+    }
+
+    const abs = path.resolve(repoRoot, rel);
+    const diskExists = fs.existsSync(abs) && fs.statSync(abs).isFile();
+    const diskContent = diskExists ? fs.readFileSync(abs, 'utf8') : null;
+    const prevMeta = entry ? entry.files.get(rel) : null;
+    const baseHash = prevMeta ? prevMeta.baseHash : diskContent !== null ? fnv1aHex(diskContent) : null;
+
+    const existingBucket = entry && entry.shards instanceof Map ? entry.shards.get(rel) : null;
+    const initialBaseContent = existingBucket
+      ? existingBucket.baseContent
+      : prevMeta && !prevMeta.sharded
+        ? prevMeta.deleted
+          ? null
+          : prevMeta.content ?? null
+        : diskContent;
+
+    const nextOptions = { ...(existingBucket?.options || {}), ...(options || {}) };
+    const nextEntries = { ...(existingBucket?.entries || {}), [String(shardKey)]: value === undefined ? null : value };
+    const assembled = String(
+      assembleShardedContent({
+        targetPath: rel,
+        baseContent: initialBaseContent,
+        shards: nextEntries,
+        options: nextOptions,
+      }) ?? ''
+    );
+    const assembledBytes = Buffer.byteLength(assembled, 'utf8');
+    if (assembledBytes > MAX_OVERLAY_FILE_BYTES) {
+      return {
+        ok: false,
+        error_code: SWARM_ERROR_CODES.PAYLOAD_TOO_LARGE,
+        stage: 'contract_validation',
+        tx_id: txId,
+        target: rel,
+        error: `Assembled shard target '${rel}' (${assembledBytes} bytes) exceeds per-file limit (${MAX_OVERLAY_FILE_BYTES} bytes).`,
+        offending_file: rel,
+        bytes: assembledBytes,
+        limit_bytes: MAX_OVERLAY_FILE_BYTES,
+        elapsed_ms: Math.round((performance.now() - t0) * 10) / 10,
+      };
+    }
+
+    if (!entry) {
+      entry = {
+        version: 0,
+        state: 'OPEN',
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now(),
+        files: new Map(),
+        shards: new Map(),
+      };
+      txs.set(txId, entry);
+    } else if (!(entry.shards instanceof Map)) {
+      entry.shards = new Map();
+    }
+
+    const shardBucket = {
+      baseContent: initialBaseContent,
+      options: nextOptions,
+      entries: nextEntries,
+    };
+    entry.shards.set(rel, shardBucket);
+    entry.files.set(rel, { content: assembled, deleted: false, baseHash, sharded: true });
+    entry.version += 1;
+    entry.updatedAtMs = Date.now();
+
+    const crossTxConflicts = computeCrossTxConflicts(txs, txId, entry);
+    const staleDiskConflicts = computeStaleDiskConflicts(repoRoot, entry);
+
+    const mergedOverlay = {};
+    for (const [fRel, meta] of entry.files.entries()) {
+      mergedOverlay[fRel] = meta.deleted ? null : meta.content;
+    }
+
+    let checkRes = { ok: true, overlay_errors: [], downstream_errors: [], elapsed_ms: 0 };
+    if (check !== false) {
+      checkRes = checkOverlay(repoRoot, mergedOverlay);
+    }
+
+    entry.state = checkRes.ok ? 'VERIFIED' : 'OPEN';
+    persistRepoTxs(repoRoot, txs);
+
+    const shardCount = Object.keys(shardBucket.entries).filter((k) => shardBucket.entries[k] !== null).length;
+    const ok = checkRes.ok && crossTxConflicts.length === 0;
+    const elapsedMs = Math.round((performance.now() - t0) * 10) / 10;
+    recordRepoEvent(repoRoot, 'tx.shard', {
+      ok,
+      tx_id: txId,
+      version: entry.version,
+      state: entry.state,
+      target: rel,
+      shard_key: String(shardKey),
+      shard_count: shardCount,
+      files: entry.files.size,
+      cross_tx_conflicts: crossTxConflicts.length,
+      stale_disk_conflicts: staleDiskConflicts.length,
+      elapsed_ms: elapsedMs,
+      error_code: ok ? null : checkRes.error_code || 'SWARM_E_CROSS_TX_CONFLICT',
+    });
+
+    return {
+      ok,
+      tx_id: txId,
+      version: entry.version,
+      state: entry.state,
+      target: rel,
+      shard_key: String(shardKey),
+      shard_count: shardCount,
+      assembled_content: assembled,
+      tx_file_count: entry.files.size,
+      tx_files: Array.from(entry.files.keys()).sort(),
+      typecheck_ok: checkRes.ok,
+      overlay_errors: checkRes.overlay_errors,
+      downstream_errors: checkRes.downstream_errors,
+      cross_tx_conflicts: crossTxConflicts,
+      stale_disk_conflicts: staleDiskConflicts,
+      elapsed_ms: elapsedMs,
+    };
+  }
+
   function txGet(repoArg, txId) {
     const rawRepo = path.resolve(repoArg);
     const repoRoot = fs.existsSync(rawRepo) ? fs.realpathSync(rawRepo) : rawRepo;
     const entry = getRepoTxs(repoRoot).get(txId);
     const overlay = {};
+    const shards = {};
     if (entry) {
       for (const [rel, meta] of entry.files.entries()) {
         overlay[rel] = meta.deleted ? null : meta.content;
+      }
+      if (entry.shards instanceof Map) {
+        for (const [rel, bucket] of entry.shards.entries()) {
+          shards[rel] = {
+            options: bucket.options || {},
+            shard_keys: Object.keys(bucket.entries || {})
+              .filter((k) => bucket.entries[k] !== null)
+              .sort(),
+            entries: bucket.entries || {},
+          };
+        }
       }
     }
     return {
@@ -1413,6 +1669,7 @@ function hasTypesNode(repoRoot) {
       version: entry ? entry.version : 0,
       state: entry ? entry.state : null,
       overlay,
+      shards,
       stale_disk_conflicts: computeStaleDiskConflicts(repoRoot, entry),
     };
   }
@@ -1428,6 +1685,7 @@ function hasTypesNode(repoRoot) {
         state: entry.state,
         updated_at_ms: entry.updatedAtMs,
         files: Array.from(entry.files.keys()).sort(),
+        sharded_files: entry.shards instanceof Map ? Array.from(entry.shards.keys()).sort() : [],
       });
     }
     return { ok: true, transactions: out };
@@ -1475,18 +1733,58 @@ function hasTypesNode(repoRoot) {
       const distinctPayloads = new Set(list.map((x) => (x.deleted ? '__TOMBSTONE__' : x.content)));
       if (list.length === 1 || distinctPayloads.size === 1) {
         disjointOverlay[rel] = list[0].deleted ? null : list[0].content;
-      } else {
-        const abs = path.resolve(repoRoot, rel);
-        const baseContent = fs.existsSync(abs) && fs.statSync(abs).isFile() ? fs.readFileSync(abs, 'utf8') : null;
-        const variants = {};
-        for (const item of list) variants[item.tx_id] = item.deleted ? null : item.content;
-        overlappingFiles.push({
-          path: rel,
-          tx_ids: list.map((x) => x.tx_id),
-          base_content: baseContent,
-          variants,
-        });
+        continue;
       }
+
+      const allSharded = list.every((item) => !item.deleted && txs.get(item.tx_id)?.shards?.has(rel));
+      if (allSharded) {
+        const seenShardVals = new Map();
+        const mergedEntries = {};
+        let mergedOptions = {};
+        let resolvedBase = null;
+        let hasShardKeyConflict = false;
+
+        for (const item of list) {
+          const bucket = txs.get(item.tx_id).shards.get(rel);
+          if (resolvedBase === null && bucket.baseContent !== null && bucket.baseContent !== undefined) {
+            resolvedBase = bucket.baseContent;
+          }
+          mergedOptions = { ...mergedOptions, ...(bucket.options || {}) };
+          for (const [sKey, sVal] of Object.entries(bucket.entries || {})) {
+            const serialized = JSON.stringify(sVal);
+            if (seenShardVals.has(sKey) && seenShardVals.get(sKey) !== serialized) {
+              hasShardKeyConflict = true;
+              break;
+            }
+            seenShardVals.set(sKey, serialized);
+            mergedEntries[sKey] = sVal;
+          }
+          if (hasShardKeyConflict) break;
+        }
+
+        if (!hasShardKeyConflict) {
+          disjointOverlay[rel] = String(
+            assembleShardedContent({
+              targetPath: rel,
+              baseContent: resolvedBase,
+              shards: mergedEntries,
+              options: mergedOptions,
+            }) ?? ''
+          );
+          continue;
+        }
+      }
+
+      const abs = path.resolve(repoRoot, rel);
+      const baseContent = fs.existsSync(abs) && fs.statSync(abs).isFile() ? fs.readFileSync(abs, 'utf8') : null;
+      const variants = {};
+      for (const item of list) variants[item.tx_id] = item.deleted ? null : item.content;
+      overlappingFiles.push({
+        path: rel,
+        tx_ids: list.map((x) => x.tx_id),
+        base_content: baseContent,
+        variants,
+      });
     }
 
     const elapsedMs = Math.round((performance.now() - t0) * 10) / 10;
@@ -1508,7 +1806,7 @@ function hasTypesNode(repoRoot) {
     };
   }
 
-  return { indexRepo, checkOverlay, txPut, txGet, txList, txClear, txCompose };
+  return { indexRepo, checkOverlay, txPut, txShard, txGet, txList, txClear, txCompose };
 }
 
 function isDaemonPidAlive(sockPath) {
@@ -1571,6 +1869,15 @@ export async function startDaemonServer(realTsLib, sockPath) {
           else if (req.op === 'check_overlay') resp = engine.checkOverlay(req.repo, req.overlay || {});
           else if (req.op === 'tx_put')
             resp = engine.txPut(req.repo, req.tx_id, req.overlay || {}, req.check !== false, {
+              expectedVersion: req.expected_version ?? null,
+            });
+          else if (req.op === 'tx_shard')
+            resp = engine.txShard(req.repo, req.tx_id, {
+              target: req.target,
+              shardKey: req.shard_key,
+              value: req.value,
+              options: req.options || {},
+              check: req.check !== false,
               expectedVersion: req.expected_version ?? null,
             });
           else if (req.op === 'tx_get') resp = engine.txGet(req.repo, req.tx_id);

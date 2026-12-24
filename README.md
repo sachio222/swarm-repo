@@ -1,57 +1,86 @@
-# `swarm-repo` (v1.6.8)
+# `swarm-repo` (v1.7.0)
 
 [![Cross-OS Smoke & Transaction CI](https://github.com/sachio222/swarm-repo/actions/workflows/ci.yml/badge.svg)](https://github.com/sachio222/swarm-repo/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/swarm-repo?color=10E589&label=npm)](https://www.npmjs.com/package/swarm-repo)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-`swarm-repo` runs parallel single-turn TypeScript, JavaScript, React/JSX (`.tsx` & `.jsx`), **Vite**, and **Next.js** nanobots, and merges concurrent coding sessions, directly in memory against a single Git checkout without creating `git worktree` branches or stalling in serial `git merge` queues.
+`swarm-repo` runs parallel single-turn TypeScript, JavaScript/ESM, React/JSX (`.tsx` & `.jsx`), **Vite**, **Next.js**, and **Python 3** nanobots, accumulates lock-free keyed sub-file shards across 10-40 parallel workers, and merges concurrent coding sessions directly in memory against a single Git checkout without creating `git worktree` branches or stalling in serial `git merge` queues.
 
 ## Measured Benchmarks Across Vite (`.jsx`), Next.js (`.tsx` + `@/*`), and 220-File Repositories
 
-- **220-file multi-domain feature (`CommerceMesh`, 220 baseline tests):** 5 parallel Git worktrees coded in `43 s` and then lost `135 s` resolving `<<<<<<<` merge conflicts and broken cross-branch route tests (`177.8 s` total). `swarm-repo` locked `.d.ts` stubs in RAM (`~30 ms`), sliced each nanobot prompt by `95.3%` (`84.2 KB -> 4.0 KB`), and promoted one clean diff in **`52.5 s` (`3.38×` faster, `0` conflicts, `12.5%` lower price-weighted token cost, `242/242` tests passing)**.
-- **140-file `.tsx` + `@/*` breaking contract refactor (`NextShop`, 132 baseline `.ts`/`.tsx` tests):** Replacing a shared `quote_engine.ts` function signature across 6 unlisted `.ts`/`.tsx` callers while shipping 4 new `.tsx` Checkout V2 components caused **`23` conflicted file merges (`171.4 s`)** across 5 Git worktrees. `swarm-repo` discovered all 6 broken callers in RAM, auto-recruited 6 migration nanobots alongside 7 builders and 7 `.test.tsx` writers, and finished in **`49.1 s` (`3.49×` faster, `0` conflicts, `7/7` unseen `.tsx` holdout)**.
-- **3 concurrent coding sessions on 1 checkout (`NextShop`):** 3 top-level agents editing shared `commerce.ts` and `router.ts` at the same time merged in RAM via `txCompose` in **`31.4 s` (`0` worktrees, `-34.6%` token cost)** vs **`75.9 s`** across 3 Git worktrees (`2.42×` faster).
+- **220-file multi-domain feature (`CommerceMesh`, 220 baseline tests):** 5 parallel Git worktrees coded in `43 s` and then lost `135 s` resolving `<<<<<<<` merge conflicts and broken cross-branch route tests (`177.8 s` total wall time). `swarm-repo` locked `.d.ts` stubs in RAM (`~30 ms`), sliced each nanobot prompt by `95.3%` (`84.2 KB -> 4.0 KB`), and promoted one clean diff in **`52.5 s` (`3.38x` faster, `0` conflicts, `12.5%` lower price-weighted token cost, `242/242` tests passing)**.
+- **140-file `.tsx` + `@/*` breaking contract refactor (`NextShop`, 132 baseline `.ts`/`.tsx` tests):** Replacing a shared `quote_engine.ts` function signature across 6 unlisted `.ts`/`.tsx` callers while shipping 4 new `.tsx` Checkout V2 components caused **`23` conflicted file merges (`171.4 s`)** across 5 Git worktrees. `swarm-repo` discovered all 6 broken callers in RAM, auto-recruited 6 migration nanobots alongside 7 builders and 7 `.test.tsx` writers, and finished in **`49.1 s` (`3.49x` faster, `0` conflicts, `7/7` unseen `.tsx` holdout)**.
+- **3 concurrent coding sessions on 1 checkout (`NextShop`):** 3 top-level agents editing shared `commerce.ts` and `router.ts` at the same time merged in RAM via `txCompose` in **`31.4 s` (`0` worktrees, `-34.6%` token cost)** vs **`75.9 s`** across 3 Git worktrees (`2.42x` faster).
 - **Zero-`tsconfig` Vite 6 + React 19 `.jsx` feature wave (`swarm-lab/hub`):** Synthesized an in-memory `allowJs` graph, built 3 new `.js`/`.jsx` UI modules, updated `src/App.jsx`, verified `6/6` `.test.js`/`.test.jsx` suites (`0` retries), and passed production `vite build` (`4,583` modules in `2.55 s`) in **`38.3 s`**.
 
-## Supported Stacks (`ts-js-vite` Adapter)
+## Supported Stacks (`ts-js-vite` & `python` Adapters)
 
-- **Vite (`.js` / `.jsx` zero-`tsconfig` SPAs & `react-ts` `tsconfig.app.json` project references):** Synthesizes an in-memory `allowJs` AST graph when `tsconfig.json` is absent (zero config files written to disk), follows `"references": [{ "path": "./tsconfig.app.json" }]`, parses `resolve.alias` from `vite.config.{js,ts,mjs}`, and catches JS/JSX syntax errors plus broken relative/alias imports and missing named exports in RAM.
+- **Vite (`.js` / `.jsx` zero-`tsconfig` SPAs & `react-ts` `tsconfig.app.json` project references):** Synthesizes an in-memory `allowJs` AST graph when `tsconfig.json` is absent (`0` config files written to disk), follows `"references": [{ "path": "./tsconfig.app.json" }]`, parses `resolve.alias` from `vite.config.{js,ts,mjs}`, and catches JS/JSX syntax errors plus broken relative/alias imports and missing named exports in RAM.
+- **Zero-Config Browser ES Module Folders (`index.html` + modular `.js` / `.mjs`):** Indexes native ES module websites with zero `package.json` or bundler config, verifying module imports, named exports, and `node:test` suites in RAM and copy-on-write staging.
 - **Next.js & React (`.ts` / `.tsx`):** Supports `"jsx": "preserve"`, JSONC comments + `"extends"` chains, `@/*` `paths` aliases, CSS Modules (`*.module.css` identity Proxy), and `.svg`/`.png` asset imports.
-- **Node (`>= 20.10.0`) + Multi-Project Vitest / Jest / `node:test`:** Supports Node 20, 22 LTS, and 24 LTS out of the box (with zero-thread `module.registerHooks` active automatically on Node `>= 22.15`), auto-detects `vitest` (including `package.json` `scripts.test` `--project` flags such as `--project node --project browser`, with 300s default timeout and `--test-timeout` / `--selective` overrides), `jest`, or native `node --test`, symlink-mirrors parent monorepo / full-stack workspace siblings (`../supabase`, `../fixtures`, `../scripts`) in virtual `O(1)` hardlink staging, skips `.next`/`.turbo`/`dist`/`coverage` caches, and baseline-filters pre-existing errors in untouched legacy files so brownfield waves never stall on unrelated dormant code.
+- **Python 3 (`pyproject.toml`, `requirements.txt`, or `*.py`):** Uses Python's standard-library `ast` module (zero extra `pip` dependencies) to extract compact `.pyi` 1-hop signature slices, validate syntax plus cross-module `from pkg.mod import sym` linkages in RAM, and run `pytest` or `unittest` inside copy-on-write hardlink staging.
+- **Mixed `Python + web/` Full-Stack Repositories:** Lock the shared API/JSON contract first, then run `--tx` waves on both the Python backend and `./web` frontend (for Go or Rust backends, lock the JSON contract first and run disjoint 1-file backend slices).
+- **Node (`>= 20.10.0`) + Multi-Project Vitest / Jest / `node:test`:** Works across Node 20, 22 LTS, and 24 LTS (with synchronous `module.registerHooks` active automatically on Node `>= 22.15`), auto-detects `vitest` (`--project` flags and `300 s` default budget), `jest`, or `node --test`, symlink-mirrors parent workspace siblings (`../supabase`, `../fixtures`, `../scripts`) in `O(1)` hardlink staging, and baseline-filters pre-existing errors in untouched legacy files.
 
-## Distributed Safety & Crash-Recovery Guarantees (`v1.6.8`)
+## Sub-File Keyed Sharding (`N` Workers Into `1` Shared File) & Opt-In URL Liveness
 
-- **Dirty-Worktree & Branch-Drift Refusal (`SWARM_E_DIRTY_WORKTREE`, `SWARM_E_STALE_BASE`):** Promotion refuses to overwrite uncommitted Git edits unless `--allow-dirty` is passed, and refuses to promote transactions whose underlying disk files drifted after `tx_id` opened (such as an external `git pull` or branch switch) unless `--allow-stale` is passed.
+When 10-40 parallel research or coding workers populate one shared URL registry, state map, route table, barrel export, Python dictionary, or JSON config, whole-file edits collide on the last writer. `swarm_tx_shard` (and `npx swarm-repo shard` / `npx swarm-repo map`) lets every worker write only its own key into a shared RAM transaction:
+
+```sh
+# 1. Parallel subagents pour individual keys into one shared module in RAM (lock-free, 0 overwrites):
+npx swarm-repo shard . src/shared/area-urls.mjs GA '"https://georgiawildlife.com/hunting/regulations"' --export AREA_URLS --tx wave1 --no-check
+npx swarm-repo shard . src/shared/area-urls.mjs SC '"https://www.dnr.sc.gov/regs/"' --export AREA_URLS --tx wave1 --no-check
+
+# 2. Verify whole-repo imports, tests, and live HTTP URL status (catches 404 links before disk write):
+npx swarm-repo apply . --tx wave1 --verify-urls
+```
+
+Or run the entire fan-out directly over structured JSON APIs with `swarm-repo map`:
+
+```sh
+npx swarm-repo map "Return the official state wildlife hunting regulations URL" \
+  --items GA,SC,NC,TN \
+  --target src/shared/area-urls.mjs \
+  --export AREA_URLS \
+  --search --verify-urls --apply
+```
+
+- **4 deterministic shard assembly modes:** `'object'` (sorted JS/TS exported object literal, optional `--as-const` and `--raw-expr`), `'json'` (sorted JSON object), `'python-dict'` (sorted Python dictionary literal), and `'barrel'` (`export *` / named barrel re-exports), plus `null` tombstones to remove a key.
+- **Opt-in `--verify-urls` (`verify_urls: true`):** Performs `0` network calls by default; when enabled on `verify`, `apply`, `run`, or `map`, runs concurrent HTTP HEAD/GET checks across URLs in the candidate overlay and blocks promotion if dead `404` URLs are present.
+
+## Distributed Safety & Crash-Recovery Guarantees (`v1.7.0`)
+
+- **Dirty-Worktree & Branch-Drift Refusal (`SWARM_E_DIRTY_WORKTREE`, `SWARM_E_STALE_BASE`):** Promotion refuses to overwrite uncommitted Git edits unless `--allow-dirty` is passed, and refuses to promote transactions whose underlying disk files drifted after `tx_id` opened unless `--allow-stale` is passed.
 - **Path & Symlink Sandbox (`SWARM_E_PATH_SANDBOX`, `SWARM_E_PAYLOAD_TOO_LARGE`):** Rejects `../` traversal, null bytes, symlink escapes outside `repoRoot`, writes into `.git/**`, `node_modules/**`, or `.env` secret files, overlays above `4 MiB` per file, and socket frames above `32 MiB`.
-- **Durable `tx_id` Sessions & Optimistic CAS (`SWARM_E_TX_CAS_MISMATCH`, `SWARM_E_TX_NOT_FOUND`):** Active transactions persist atomically across `180 s` daemon idle shutdowns and `SIGTERM` restarts, reconnect in-flight RPCs automatically, advance monotonic integer versions (`expected_version` compare-and-swap), and support deletion tombstones (`null`).
+- **Durable `tx_id` Sessions & Optimistic Compare-and-Swap (`SWARM_E_TX_CAS_MISMATCH`, `SWARM_E_TX_NOT_FOUND`):** Active transactions (including accumulated `txShard` entries) persist atomically across `180 s` daemon idle shutdowns and `SIGTERM` restarts, reconnect in-flight RPCs automatically, advance monotonic integer versions (`expected_version` CAS), and support deletion tombstones (`null`).
 - **Two-Phase Write-Ahead Rollback Journal (`SWARM_E_APPLY_ROLLED_BACK`) & `undo`:** Records pre-apply bytes and post-apply SHA-256 digests before touching any checkout file. Any mid-batch failure rolls back every touched file automatically, and `npx swarm-repo undo` restores the prior working tree while refusing to overwrite subsequent hand-edits (`SWARM_E_UNDO_CONFLICT` unless `--force`).
 - **HTTP Backoff & Rotating Flight Recorder (`observability.mjs`):** Header-only API auth (`x-goog-api-key`), `AbortController` timeouts (`SWARM_E_PROVIDER_TIMEOUT`), jittered retry + `Retry-After` on HTTP `429`/`5xx`, `MAX_TOKENS` truncation checks (`SWARM_E_OUTPUT_TRUNCATED`), and a `2 MiB` rotating JSONL flight log inspectable via `status` and `events`.
 
 ## Requirements
 
-- Node `>= 20.10.0` (Node 20, 22 LTS, and 24 LTS work out of the box, with zero-thread `module.registerHooks` active automatically on Node `>= 22.15`)
-- `typescript >= 5.5.0` (declared as a direct dependency of `swarm-repo`, so pure `.js`/`.jsx` Vite repos need zero extra packages)
-- Zero Python runtime dependencies
+- Node `>= 20.10.0` (Node 20, 22 LTS, and 24 LTS work out of the box)
+- `typescript >= 5.5.0` (installed automatically as a direct dependency of `swarm-repo`, so pure `.js`/`.mjs`/`.jsx` and Python repos need zero extra npm packages)
+- Python `>= 3.9` on `PATH` only when targeting Python repositories (uses Python stdlib `ast` and `unittest` or installed `pytest`; zero `pip` dependencies required by `swarm-repo`)
 
 ## Quickstart
 
-### Preflight any Vite, Next.js, or TypeScript repository (`< 200 ms`, `0` tokens)
+### Preflight any Vite, Next.js, ESM, TypeScript, or Python repository (`< 200 ms`, `0` tokens)
 
 ```sh
 npx swarm-repo doctor --smoke
 ```
 
-Run before spending model tokens to verify Node runtime hooks, `tsconfig` / zero-`tsconfig` Vite mode, baseline diagnostics, auto-detected test runner (`vitest`, `jest`, or `node:test`), and same-filesystem `O(1)` hardlink staging.
+Run before spending model tokens to verify runtime hooks, module-graph resolution, baseline diagnostics, auto-detected test runner (`vitest`, `jest`, `node:test`, `pytest`, or `unittest`), and same-filesystem `O(1)` hardlink staging.
 
-### Onboard a repository for team-portable MCP + skill routing (zero API key required)
+### Onboard a repository for team-portable Model Context Protocol (MCP) + skill routing (zero API key required)
 
 ```sh
 npx swarm-repo init --portable
 ```
 
-Warms the resident Unix-socket `.d.ts` daemon, writes `.agents/skills/swarm-repo/SKILL.md`, and automatically merges a team-portable `swarm-repo` entry (`npx -y swarm-repo mcp`, zero machine-specific paths) into `.mcp.json`, `.cursor/mcp.json`, and `.vscode/mcp.json` while preserving existing MCP server entries so Codex, Antigravity, Cursor, and VS Code coordinate parallel edits in RAM instead of spawning `git worktree` checkouts.
+Warms the resident Unix-socket AST daemon, writes `.agents/skills/swarm-repo/SKILL.md`, and merges a team-portable `swarm-repo` entry (`npx -y swarm-repo mcp`, zero machine-specific paths) into `.mcp.json`, `.cursor/mcp.json`, and `.vscode/mcp.json` while preserving existing MCP server entries.
 
-### Run a multi-wave nanobot build over structured JSON APIs (`4.3×` lower input tokens)
+### Run a multi-wave nanobot build over structured JSON APIs (`4.3x` lower input tokens)
 
 When `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) or `OPENAI_API_KEY` is set in your shell or `.env`:
 
@@ -77,16 +106,17 @@ Use `status` and `events` to inspect active `tx_id` versions, WAL commit receipt
 npx swarm-repo mcp --repo .
 ```
 
-Exposes JSON-RPC 2.0 `stdio` tools backed by the warm RAM daemon (when each saves time or prevents breakage):
+Exposes JSON-RPC 2.0 `stdio` tools backed by the warm RAM daemon:
 
-- `swarm_doctor`: Run once on an unfamiliar repository to verify `tsconfig` / Vite zero-`tsconfig` resolution, baseline cleanliness, and detected Vitest/Jest/`node:test` runner before starting a wave.
-- `swarm_ticket_slice`: Use before Wave 1 planning to cut 100–220+ file `.d.ts` prompts by `88–90%` without hiding 1-hop contract neighbors.
-- `swarm_overlay_check`: Catch cross-file type and export errors across the repository in `~20–60 ms` of RAM (or advance a durable `tx_id` with `expected_version` CAS) before writing a single byte to disk.
-- `swarm_blast_radius`: Run immediately after locking a breaking contract stub (or file deletion `null` tombstone) to find every unlisted broken `src/` caller in RAM and recruit 1-turn migration workers before merge.
-- `swarm_target_slice`: Restrict each Wave 2 nanobot to its `2–4` KB 1-hop `.d.ts` + stub neighborhood (`-93%` to `-95%` prompt size), preventing small models from overwriting unrelated files.
+- `swarm_doctor`: Verify module-graph config, baseline cleanliness, and detected Vitest/Jest/`node:test`/`pytest`/`unittest` runner before starting a wave.
+- `swarm_ticket_slice`: Cut 100-220+ file `.d.ts` or `.pyi` planning prompts by `88-90%` while keeping 1-hop contract neighbors intact.
+- `swarm_overlay_check`: Catch cross-file type, syntax, and import errors across the repository in `~20-60 ms` of RAM (or advance a durable `tx_id` with `expected_version` CAS) before writing to disk.
+- `swarm_tx_shard`: Accumulate keyed sub-file entries from 10-40 parallel coding or research workers into one shared `.ts`, `.mjs`, `.js`, `.json`, or `.py` file in RAM without whole-file collisions.
+- `swarm_blast_radius`: Pinpoint every unlisted broken caller in RAM immediately after locking a refactored contract stub or `null` deletion tombstone.
+- `swarm_target_slice`: Restrict each Wave 2 nanobot to its `2-4 KB` 1-hop `.d.ts`/`.pyi` + stub neighborhood (`93-95%` smaller prompt), keeping small models focused on their assigned target.
 - `swarm_impact`: Run only the test suites transitively importing edited modules during inner repair loops so feedback stays sub-second.
-- `swarm_tx_compose`: Auto-merge disjoint files across concurrent `tx_id` agent sessions on one checkout and isolate overlapping shared files for parallel 1-turn arbitration instead of serial `git merge` conflicts.
-- `swarm_verify_and_apply`: Execute `.ts`, `.tsx`, `.js`, and `.jsx` tests across 8 workers inside a copy-on-write hardlink tree and promote through the crash-atomic WAL only when all tests pass and dirty/stale checks clear.
+- `swarm_tx_compose`: Auto-merge disjoint files across concurrent `tx_id` agent sessions on one checkout and isolate overlapping shared files for 1-turn arbitration.
+- `swarm_verify_and_apply`: Execute tests (plus optional `verify_urls: true` HTTP dead-link verification) inside a copy-on-write hardlink tree and promote through the crash-atomic WAL only when every check passes.
 - `swarm_undo`: Restore the working tree from the latest WAL commit receipt while protecting any file edited by hand after commit.
 - `swarm_status`: Inspect active durable `tx_id` sessions, recent WAL `commit_receipt` digests, and recent JSONL flight-recorder events.
 - `swarm_tx_clear`: Drop finished or aborted `tx_id` overlays so subsequent sessions check against clean working-tree state.
