@@ -1,7 +1,7 @@
 // Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 `stdio` server for `swarm-repo`.
 // Supports both newline-delimited JSON-RPC 2.0 (MCP 2024-11-05 / 2025-03-26 standard stdio) and Content-Length framing.
 import path from 'node:path';
-import { RepoEngine } from './engine.mjs';
+import { RepoEngine, normalizeProjectList, parseDurationMs } from './engine.mjs';
 
 const PROTOCOL_VERSION = '2024-11-05';
 
@@ -74,7 +74,16 @@ export const MCP_TOOLS = [
         overlay: { type: 'object', description: 'Map of relative file path -> content (merged onto tx_id overlay if tx_id is also set).' },
         tx_id: { type: 'string', description: 'Optional RAM transaction ID to verify and promote (cleared automatically after a passing apply).' },
         apply: { type: 'boolean', description: 'Set true to atomically write verified files to the working tree; false runs staging verification only.' },
-        selective: { type: 'boolean', description: 'When apply is false, set true to run only AST-impacted tests for fast seam-repair checks.' },
+        selective: { type: 'boolean', description: 'Set true to run only AST-impacted test suites instead of the full repository suite.' },
+        projects: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional Vitest project names (e.g. ["node", "browser"]); auto-detected from package.json scripts.test when omitted.',
+        },
+        timeout_ms: {
+          type: 'integer',
+          description: 'Optional test suite timeout in milliseconds (defaults to 300000 ms for Vitest/Jest and 180000 ms for node:test).',
+        },
         allow_dirty: { type: 'boolean', description: 'Set true to allow overwriting target files that already have uncommitted git edits (default false).' },
         allow_stale: { type: 'boolean', description: 'Set true to allow applying a tx whose base disk files drifted after tx open (default false).' },
         expected_version: { type: 'integer', description: 'Optional CAS version check on tx_id before promotion.' },
@@ -126,6 +135,9 @@ export const MCP_TOOLS = [
       type: 'object',
       properties: {
         repo: { type: 'string', description: 'Repository path to diagnose (defaults to server working directory).' },
+        smoke: { type: 'boolean', description: 'Run a 1-file copy-on-write test smoke check in staging (default false).' },
+        projects: { type: 'array', items: { type: 'string' }, description: 'Optional Vitest project names override.' },
+        timeout_ms: { type: 'integer', description: 'Optional smoke test timeout in milliseconds.' },
       },
     },
   },
@@ -169,7 +181,7 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
         result: {
           protocolVersion: params?.protocolVersion || PROTOCOL_VERSION,
           capabilities: { tools: {} },
-          serverInfo: { name: 'swarm-repo', version: '1.6.7' },
+          serverInfo: { name: 'swarm-repo', version: '1.6.8' },
         },
       };
     }
@@ -217,10 +229,15 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
         out = await eng.affectedTests(ov);
       } else if (tname === 'swarm_verify_and_apply') {
         const txId = args.tx_id ? String(args.tx_id) : null;
+        const timeoutMs = parseDurationMs(args.timeout_ms ?? null);
+        const projects = normalizeProjectList(args.projects ?? null);
         if (args.apply) {
           out = await eng.applyVerified(args.overlay || {}, {
             txId,
             expectedVersion: args.expected_version ?? null,
+            selective: Boolean(args.selective),
+            timeoutMs,
+            projects,
             allowDirty: Boolean(args.allow_dirty),
             allowStale: Boolean(args.allow_stale),
           });
@@ -238,10 +255,18 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
               };
             } else {
               ov = { ...(tx.overlay || {}), ...ov };
-              out = await eng.verifyInStaging(ov, { selective: Boolean(args.selective) });
+              out = await eng.verifyInStaging(ov, {
+                selective: Boolean(args.selective),
+                timeoutMs,
+                projects,
+              });
             }
           } else {
-            out = await eng.verifyInStaging(ov, { selective: Boolean(args.selective) });
+            out = await eng.verifyInStaging(ov, {
+              selective: Boolean(args.selective),
+              timeoutMs,
+              projects,
+            });
           }
         }
       } else if (tname === 'swarm_tx_clear') {
@@ -251,7 +276,11 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
       } else if (tname === 'swarm_tx_compose') {
         out = await eng.txCompose(Array.isArray(args.tx_ids) ? args.tx_ids : null);
       } else if (tname === 'swarm_doctor') {
-        out = await eng.doctor();
+        out = await eng.doctor({
+          smoke: Boolean(args.smoke),
+          timeoutMs: parseDurationMs(args.timeout_ms ?? null),
+          projects: normalizeProjectList(args.projects ?? null),
+        });
       } else if (tname === 'swarm_undo') {
         out = await eng.undo({
           journalId: args.journal_id ? String(args.journal_id) : null,

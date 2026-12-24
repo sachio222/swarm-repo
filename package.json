@@ -1,6 +1,6 @@
 {
   "name": "swarm-repo",
-  "version": "1.6.7",
+  "version": "1.6.8",
   "description": "Zero-worktree parallel TypeScript, JavaScript/JSX, Vite, and Next.js nanobot engine: resident AST daemon, 1-hop prompt slicing, RAM overlay & blast-radius checker, crash-atomic WAL, MCP server, and 3-wave runner.",
   "license": "MIT",
   "author": "Jake Krajewski",

@@ -912,6 +912,81 @@ declare module 'node:assert' {
   import strict = require('node:assert/strict');
   export = strict;
 }
+declare module 'node:fs' {
+  export function readFileSync(path: string | URL, options: string | { encoding: string; flag?: string }): string;
+  export function readFileSync(path: string | URL, options?: { encoding?: null; flag?: string } | null): any;
+  export function writeFileSync(file: string | URL, data: string | Uint8Array, options?: any): void;
+  export function existsSync(path: string | URL): boolean;
+  export function mkdirSync(path: string | URL, options?: any): string | undefined;
+  export function rmSync(path: string | URL, options?: any): void;
+  export function readdirSync(path: string | URL, options?: any): any[];
+  export function statSync(path: string | URL, options?: any): any;
+  export function lstatSync(path: string | URL, options?: any): any;
+  export function realpathSync(path: string | URL, options?: any): string;
+  export function mkdtempSync(prefix: string, options?: any): string;
+  const fsDefault: Record<string, any>;
+  export default fsDefault;
+}
+declare module 'node:fs/promises' {
+  export function readFile(path: string | URL, options?: any): Promise<any>;
+  export function writeFile(file: string | URL, data: any, options?: any): Promise<void>;
+  export function mkdir(path: string | URL, options?: any): Promise<string | undefined>;
+  export function rm(path: string | URL, options?: any): Promise<void>;
+  export function readdir(path: string | URL, options?: any): Promise<any[]>;
+  export function stat(path: string | URL, options?: any): Promise<any>;
+}
+declare module 'node:path' {
+  export const sep: string;
+  export const delimiter: string;
+  export const posix: Record<string, (...args: any[]) => any>;
+  export const win32: Record<string, (...args: any[]) => any>;
+  export function join(...paths: string[]): string;
+  export function resolve(...paths: string[]): string;
+  export function dirname(p: string): string;
+  export function basename(p: string, suffix?: string): string;
+  export function extname(p: string): string;
+  export function relative(from: string, to: string): string;
+  export function normalize(p: string): string;
+  export function isAbsolute(p: string): boolean;
+  const pathDefault: Record<string, any>;
+  export default pathDefault;
+}
+declare module 'node:url' {
+  export function fileURLToPath(url: string | URL): string;
+  export function pathToFileURL(path: string): URL;
+}
+declare module 'node:os' {
+  export function tmpdir(): string;
+  export function homedir(): string;
+  export function platform(): string;
+  export function cpus(): any[];
+  const osDefault: Record<string, any>;
+  export default osDefault;
+}
+declare module 'node:crypto' {
+  export function randomUUID(): string;
+  export function randomBytes(size: number): any;
+  export function createHash(algorithm: string): any;
+  const cryptoDefault: Record<string, any>;
+  export default cryptoDefault;
+}
+declare module 'node:child_process' {
+  export function spawn(command: string, args?: readonly string[], options?: any): any;
+  export function spawnSync(command: string, args?: readonly string[], options?: any): any;
+  export function execFileSync(file: string, args?: readonly string[], options?: any): any;
+}
+declare const process: {
+  env: Record<string, string | undefined>;
+  argv: string[];
+  cwd(): string;
+  pid: number;
+  platform: string;
+  execPath: string;
+  versions: Record<string, string>;
+  exit(code?: number): never;
+  stdout: { write(chunk: string | Uint8Array): boolean; isTTY?: boolean };
+  stderr: { write(chunk: string | Uint8Array): boolean; isTTY?: boolean };
+};
 `.trimStart();
 
 const TEST_GLOBALS_AMBIENT_DTS = `

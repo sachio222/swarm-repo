@@ -100,6 +100,8 @@ export async function runNanobotWaves({
   maxFilesPerBuilder = 1,
   dryRun = false,
   allowDirty = false,
+  testTimeoutMs = null,
+  projects = null,
   onLog = () => {},
 }) {
   const absRepo = path.resolve(repoRoot);
@@ -125,7 +127,7 @@ export async function runNanobotWaves({
   for (const diskTest of RepoEngine.discoverTestFiles(absRepo)) {
     existingTests.add(diskTest);
   }
-  const detectedRunner = eng.detectTestRunner(absRepo);
+  const detectedRunner = eng.detectTestRunner(absRepo, { projects });
   const hasPathAliases = eng._loadPathRules().rules.length > 0;
   const projectStack = detectProjectStack(absRepo);
   const isJsOnlyRepo = projectStack.language === 'javascript-jsx';
@@ -386,7 +388,11 @@ ${ticketText}`;
   // ---------------- WAVE 3: SELECTIVE COW STAGING -> SEAM OBSERVERS -> ATOMIC APPLY ----------------
   onLog(`[wave 3] Running hardlink COW staging verification...`);
   const tV0 = performance.now();
-  let ver = await eng.verifyInStaging(liveOverlay, { selective: true });
+  let ver = await eng.verifyInStaging(liveOverlay, {
+    selective: true,
+    timeoutMs: testTimeoutMs,
+    projects,
+  });
   toolTimeS += (performance.now() - tV0) / 1000;
 
   let observersSpawned = 0;
@@ -461,7 +467,11 @@ ${ticketText}`;
     }
 
     const tVr = performance.now();
-    ver = await eng.verifyInStaging(liveOverlay, { selective: true });
+    ver = await eng.verifyInStaging(liveOverlay, {
+      selective: true,
+      timeoutMs: testTimeoutMs,
+      projects,
+    });
     toolTimeS += (performance.now() - tVr) / 1000;
   }
 
@@ -469,10 +479,20 @@ ${ticketText}`;
     const tAp = performance.now();
     if (dryRun) {
       if ((ver.tests_selected || 0) < (ver.tests_total_files || 0)) {
-        ver = await eng.verifyInStaging(liveOverlay, { selective: false, skipTypecheck: true });
+        ver = await eng.verifyInStaging(liveOverlay, {
+          selective: false,
+          skipTypecheck: true,
+          timeoutMs: testTimeoutMs,
+          projects,
+        });
       }
     } else {
-      ver = await eng.applyVerified(liveOverlay, { priorVerification: ver, allowDirty });
+      ver = await eng.applyVerified(liveOverlay, {
+        priorVerification: ver,
+        allowDirty,
+        timeoutMs: testTimeoutMs,
+        projects,
+      });
     }
     toolTimeS += (performance.now() - tAp) / 1000;
   }

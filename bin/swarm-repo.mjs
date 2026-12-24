@@ -2,17 +2,17 @@
 // `swarm-repo` v1.4 - Zero-worktree parallel TypeScript/TSX nanobot CLI & MCP server (zero Python required).
 import fs from 'node:fs';
 import path from 'node:path';
-import { RepoEngine } from '../src/engine.mjs';
+import { RepoEngine, normalizeProjectList, parseDurationMs } from '../src/engine.mjs';
 import { initRepository } from '../src/init.mjs';
 import { startMcpStdioServer } from '../src/mcp.mjs';
 import { runNanobotWaves } from '../src/runner.mjs';
 
-const HELP_TEXT = `swarm-repo v1.6.7 - Zero-worktree parallel TypeScript, JSX, Vite & Next.js nanobot engine
+const HELP_TEXT = `swarm-repo v1.6.8 - Zero-worktree parallel TypeScript, JSX, Vite & Next.js nanobot engine
 
 Commands:
-  swarm-repo doctor [repo] [--smoke] [--json]
+  swarm-repo doctor [repo] [--smoke] [--project NAME] [--test-timeout SEC] [--json]
       Verifies Node runtime, tsconfig JSONC/extends/paths/jsx, baseline TypeScript health, auto-detected
-      Vitest/Jest/node:test runner, and same-filesystem O(1) hardlink staging in <200 ms (0 tokens).
+      Vitest/Jest/node:test runner (including package.json --project flags & virtual workspace root) in <200 ms.
 
   swarm-repo init [repo] [--portable] [--cursor] [--vscode] [--no-mcp]
       Warms the RAM TypeScript/TSX daemon and installs .agents/skills/swarm-repo/SKILL.md + portable .mcp.json
@@ -44,10 +44,10 @@ Commands:
   swarm-repo impact <repo> [overlay.json] [--tx ID]
       Selects only test suites transitively importing touched src/ modules for sub-second repair loops.
 
-  swarm-repo verify <repo> [overlay.json] [--tx ID] [--selective]
-      Runs parallel Node .ts/.tsx tests in a hardlink copy-on-write staging tree without touching working-tree inodes.
+  swarm-repo verify <repo> [overlay.json] [--tx ID] [--selective] [--project NAME] [--test-timeout SEC]
+      Runs parallel tests in a virtual workspace hardlink staging tree (mirroring ../supabase & sibling folders).
 
-  swarm-repo apply <repo> [overlay.json] [--tx ID] [--expected-version N] [--allow-dirty] [--allow-stale]
+  swarm-repo apply <repo> [overlay.json] [--tx ID] [--selective] [--project NAME] [--test-timeout SEC] [--expected-version N] [--allow-dirty] [--allow-stale]
       Verifies tests in copy-on-write staging and commits via a Two-Phase Write-Ahead Rollback Journal (WAL).
 
   swarm-repo undo [repo] [journal_id] [--force]
@@ -67,20 +67,62 @@ Payload format:
 function parseFlags(argv) {
   const pos = [];
   const flags = {};
+  const BOOL_KEYS = new Set([
+    'no-mcp',
+    'dry-run',
+    'selective',
+    'help',
+    'portable',
+    'cursor',
+    'vscode',
+    'json',
+    'allow-dirty',
+    'allow-stale',
+    'force',
+    'smoke',
+  ]);
+  const LIST_KEYS = new Set(['project', 'projects']);
+
+  const recordFlag = (k, val) => {
+    if (LIST_KEYS.has(k)) {
+      if (!Array.isArray(flags.projects)) flags.projects = [];
+      flags.projects.push(val);
+    } else {
+      flags[k] = val;
+    }
+  };
+
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--')) {
-      const k = a.slice(2);
-      if (['no-mcp', 'dry-run', 'selective', 'help', 'portable', 'cursor', 'vscode', 'json', 'allow-dirty', 'allow-stale', 'force', 'smoke'].includes(k)) {
-        flags[k] = true;
+      const raw = a.slice(2);
+      const eq = raw.indexOf('=');
+      if (eq > 0) {
+        const k = raw.slice(0, eq);
+        const v = raw.slice(eq + 1);
+        recordFlag(k, BOOL_KEYS.has(k) ? v !== 'false' : v);
+      } else if (BOOL_KEYS.has(raw)) {
+        flags[raw] = true;
       } else {
-        flags[k] = argv[++i];
+        recordFlag(raw, argv[++i]);
       }
     } else {
       pos.push(a);
     }
   }
   return { pos, flags };
+}
+
+function parseCliTimeoutFlag(flags) {
+  const raw = flags['test-timeout'] ?? flags.timeout ?? null;
+  if (raw === null || raw === undefined || raw === '') return null;
+  const s = String(raw).trim().toLowerCase();
+  if (/^\d+(?:\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return n <= 3600 ? Math.round(n * 1000) : Math.round(n);
+  }
+  return parseDurationMs(s);
 }
 
 function readOverlayArg(arg) {
@@ -162,10 +204,17 @@ async function main() {
     process.exit(res.ok ? 0 : 1);
   }
 
+  const cliTimeoutMs = parseCliTimeoutFlag(flags);
+  const cliProjects = normalizeProjectList(flags.projects);
+
   if (cmd === 'doctor') {
     const repo = path.resolve(pos[0] || flags.repo || process.cwd());
     const eng = new RepoEngine(repo);
-    const rep = await eng.doctor({ smoke: Boolean(flags.smoke) });
+    const rep = await eng.doctor({
+      smoke: Boolean(flags.smoke),
+      timeoutMs: cliTimeoutMs,
+      projects: cliProjects,
+    });
     if (flags.json) {
       process.stdout.write(JSON.stringify(rep, null, 2) + '\n');
     } else {
@@ -213,6 +262,8 @@ async function main() {
       maxFilesPerBuilder: flags['max-files'] ? Number(flags['max-files']) : 1,
       dryRun: Boolean(flags['dry-run']),
       allowDirty: Boolean(flags['allow-dirty']),
+      testTimeoutMs: cliTimeoutMs,
+      projects: cliProjects,
       onLog: (line) => process.stderr.write(`${line}\n`),
     });
     if (flags['json-out']) {
@@ -270,7 +321,11 @@ async function main() {
   } else if (cmd === 'verify') {
     let ov = pos[1] ? readOverlayArg(pos[1]) : {};
     if (flags.tx) ov = { ...((await eng.txGet(flags.tx)).overlay || {}), ...ov };
-    const res = await eng.verifyInStaging(ov, { selective: Boolean(flags.selective) });
+    const res = await eng.verifyInStaging(ov, {
+      selective: Boolean(flags.selective),
+      timeoutMs: cliTimeoutMs,
+      projects: cliProjects,
+    });
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
     process.exit(res.ok ? 0 : 1);
   } else if (cmd === 'apply') {
@@ -279,6 +334,9 @@ async function main() {
     const res = await eng.applyVerified(ov, {
       txId: flags.tx || null,
       expectedVersion: expVer,
+      selective: Boolean(flags.selective),
+      timeoutMs: cliTimeoutMs,
+      projects: cliProjects,
       allowDirty: Boolean(flags['allow-dirty']),
       allowStale: Boolean(flags['allow-stale']),
     });
