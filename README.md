@@ -1,10 +1,10 @@
-# `swarm-repo` (v1.7.0)
+# `swarm-repo` (v1.7.1)
 
 [![Cross-OS Smoke & Transaction CI](https://github.com/sachio222/swarm-repo/actions/workflows/ci.yml/badge.svg)](https://github.com/sachio222/swarm-repo/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/swarm-repo?color=10E589&label=npm)](https://www.npmjs.com/package/swarm-repo)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 
-`swarm-repo` runs parallel single-turn TypeScript, JavaScript/ESM, React/JSX (`.tsx` & `.jsx`), **Vite**, **Next.js**, and **Python 3** nanobots, accumulates lock-free keyed sub-file shards across 10-40 parallel workers, and merges concurrent coding sessions directly in memory against a single Git checkout without creating `git worktree` branches or stalling in serial `git merge` queues.
+`swarm-repo` coordinates multiple open coding agent windows on one Git checkout through a shared in-memory Air-Traffic Control Tower, runs parallel single-turn TypeScript, JavaScript/ESM, React/JSX (`.tsx` & `.jsx`), **Vite**, **Next.js**, and **Python 3** nanobots, and accumulates lock-free keyed sub-file shards across 10-40 parallel workers without creating `git worktree` branches or stalling in serial `git merge` queues.
 
 ## Measured Benchmarks Across Vite (`.jsx`), Next.js (`.tsx` + `@/*`), and 220-File Repositories
 
@@ -12,6 +12,20 @@
 - **140-file `.tsx` + `@/*` breaking contract refactor (`NextShop`, 132 baseline `.ts`/`.tsx` tests):** Replacing a shared `quote_engine.ts` function signature across 6 unlisted `.ts`/`.tsx` callers while shipping 4 new `.tsx` Checkout V2 components caused **`23` conflicted file merges (`171.4 s`)** across 5 Git worktrees. `swarm-repo` discovered all 6 broken callers in RAM, auto-recruited 6 migration nanobots alongside 7 builders and 7 `.test.tsx` writers, and finished in **`49.1 s` (`3.49x` faster, `0` conflicts, `7/7` unseen `.tsx` holdout)**.
 - **3 concurrent coding sessions on 1 checkout (`NextShop`):** 3 top-level agents editing shared `commerce.ts` and `router.ts` at the same time merged in RAM via `txCompose` in **`31.4 s` (`0` worktrees, `-34.6%` token cost)** vs **`75.9 s`** across 3 Git worktrees (`2.42x` faster).
 - **Zero-`tsconfig` Vite 6 + React 19 `.jsx` feature wave (`swarm-lab/hub`):** Synthesized an in-memory `allowJs` graph, built 3 new `.js`/`.jsx` UI modules, updated `src/App.jsx`, verified `6/6` `.test.js`/`.test.jsx` suites (`0` retries), and passed production `vite build` (`4,583` modules in `2.55 s`) in **`38.3 s`**.
+
+## Air-Traffic Control Tower: Running Multiple Agents on One Checkout (`v1.7.1`)
+
+When two or more open agent windows (Antigravity, Claude Code, Cursor, or Codex) run at the same time on one repository checkout, they coordinate automatically through the shared local Unix-socket (or Windows named-pipe) RAM daemon:
+
+- **Per-window MCP session callsigns & owner lease guard (`tx_id: "auto"`, `SWARM_E_TX_OWNER_MISMATCH`):** Each Model Context Protocol (MCP) `stdio` server assigns a unique session callsign (`<client>-<pid>-<4hex>`) and binds `tx_id: "auto"` to an isolated cart for that window. Accidental writes to another live window's cart fail with `SWARM_E_TX_OWNER_MISMATCH`, preventing cross-window `"wave1"` collisions, and leases expire automatically if an editor process exits.
+- **Up-front flight-plan claims in `< 5 ms` & live peer radar (`swarm_claim`, `npx swarm-repo claim`, `SWARM_E_CLAIM_CONFLICT`):** Before generating edits, each window reserves its target files or sub-file shard keys along with a short task intent. Overlapping file or shard-key claims return `SWARM_E_CLAIM_CONFLICT` before model tokens are spent on colliding code, while `swarm_ticket_slice`, `doctor`, and `status` broadcast live `air_traffic` peer radar banners whenever sibling windows hold active claims or staged overlays.
+- **Owner-scoped `swarm_tx_clear` (`tx-clear`):** Resetting without an explicit `tx_id` clears only the calling window's transactions (plus expired dead-process leases), so resetting one chat never wipes another window's in-flight work unless `all: true` (`--all`) is passed.
+- **Serialized `promote.lock` & algebraic disjoint-shard auto-rebase:** Concurrent `apply` promotions queue through `promote.lock`, and when two agent windows promote disjoint `swarm_tx_shard` keys into one shared file sequentially, the second promotion rebases its keys onto the newly committed file automatically without tripping a false `SWARM_E_STALE_BASE` failure.
+
+```sh
+# Lock a flight plan in < 5 ms before generating edits:
+npx swarm-repo claim . src/checkout/refund.tsx --intent "Add Checkout V2 refund card" --tx checkout-a8f1
+```
 
 ## Supported Stacks (`ts-js-vite` & `python` Adapters)
 
@@ -28,11 +42,11 @@ When 10-40 parallel research or coding workers populate one shared URL registry,
 
 ```sh
 # 1. Parallel subagents pour individual keys into one shared module in RAM (lock-free, 0 overwrites):
-npx swarm-repo shard . src/shared/area-urls.mjs GA '"https://georgiawildlife.com/hunting/regulations"' --export AREA_URLS --tx wave1 --no-check
-npx swarm-repo shard . src/shared/area-urls.mjs SC '"https://www.dnr.sc.gov/regs/"' --export AREA_URLS --tx wave1 --no-check
+npx swarm-repo shard . src/shared/area-urls.mjs GA '"https://georgiawildlife.com/hunting/regulations"' --export AREA_URLS --tx area-urls-a8f1 --no-check
+npx swarm-repo shard . src/shared/area-urls.mjs SC '"https://www.dnr.sc.gov/regs/"' --export AREA_URLS --tx area-urls-a8f1 --no-check
 
 # 2. Verify whole-repo imports, tests, and live HTTP URL status (catches 404 links before disk write):
-npx swarm-repo apply . --tx wave1 --verify-urls
+npx swarm-repo apply . --tx area-urls-a8f1 --verify-urls
 ```
 
 Or run the entire fan-out directly over structured JSON APIs with `swarm-repo map`:
@@ -48,12 +62,12 @@ npx swarm-repo map "Return the official state wildlife hunting regulations URL" 
 - **4 deterministic shard assembly modes:** `'object'` (sorted JS/TS exported object literal, optional `--as-const` and `--raw-expr`), `'json'` (sorted JSON object), `'python-dict'` (sorted Python dictionary literal), and `'barrel'` (`export *` / named barrel re-exports), plus `null` tombstones to remove a key.
 - **Opt-in `--verify-urls` (`verify_urls: true`):** Performs `0` network calls by default; when enabled on `verify`, `apply`, `run`, or `map`, runs concurrent HTTP HEAD/GET checks across URLs in the candidate overlay and blocks promotion if dead `404` URLs are present.
 
-## Distributed Safety & Crash-Recovery Guarantees (`v1.7.0`)
+## Distributed Safety & Crash-Recovery Guarantees (`v1.7.1`)
 
-- **Dirty-Worktree & Branch-Drift Refusal (`SWARM_E_DIRTY_WORKTREE`, `SWARM_E_STALE_BASE`):** Promotion refuses to overwrite uncommitted Git edits unless `--allow-dirty` is passed, and refuses to promote transactions whose underlying disk files drifted after `tx_id` opened unless `--allow-stale` is passed.
+- **Dirty-Worktree & Branch-Drift Refusal (`SWARM_E_DIRTY_WORKTREE`, `SWARM_E_STALE_BASE`):** Promotion blocks overwriting uncommitted Git edits unless `--allow-dirty` is passed, and blocks promoting transactions whose underlying disk files drifted after `tx_id` opened unless `--allow-stale` is passed (while auto-rebasing disjoint `txShard` additions across concurrent agent windows).
 - **Path & Symlink Sandbox (`SWARM_E_PATH_SANDBOX`, `SWARM_E_PAYLOAD_TOO_LARGE`):** Rejects `../` traversal, null bytes, symlink escapes outside `repoRoot`, writes into `.git/**`, `node_modules/**`, or `.env` secret files, overlays above `4 MiB` per file, and socket frames above `32 MiB`.
-- **Durable `tx_id` Sessions & Optimistic Compare-and-Swap (`SWARM_E_TX_CAS_MISMATCH`, `SWARM_E_TX_NOT_FOUND`):** Active transactions (including accumulated `txShard` entries) persist atomically across `180 s` daemon idle shutdowns and `SIGTERM` restarts, reconnect in-flight RPCs automatically, advance monotonic integer versions (`expected_version` CAS), and support deletion tombstones (`null`).
-- **Two-Phase Write-Ahead Rollback Journal (`SWARM_E_APPLY_ROLLED_BACK`) & `undo`:** Records pre-apply bytes and post-apply SHA-256 digests before touching any checkout file. Any mid-batch failure rolls back every touched file automatically, and `npx swarm-repo undo` restores the prior working tree while refusing to overwrite subsequent hand-edits (`SWARM_E_UNDO_CONFLICT` unless `--force`).
+- **Durable `tx_id` Sessions, Owner Leases & Optimistic Compare-and-Swap (`SWARM_E_TX_OWNER_MISMATCH`, `SWARM_E_TX_CAS_MISMATCH`, `SWARM_E_TX_NOT_FOUND`):** Active transactions (including session owner leases, flight-plan claims, and accumulated `txShard` entries) persist atomically across `180 s` daemon idle shutdowns and `SIGTERM` restarts, reconnect in-flight RPCs automatically, advance monotonic integer versions (`expected_version` compare-and-swap (CAS)), and support deletion tombstones (`null`).
+- **Two-Phase Write-Ahead Log (WAL) Rollback Journal (`SWARM_E_APPLY_ROLLED_BACK`) & `undo`:** Records pre-apply bytes and post-apply SHA-256 digests before touching any checkout file. Any mid-batch failure rolls back every touched file automatically, and `npx swarm-repo undo` restores the prior working tree while refusing to overwrite subsequent hand-edits (`SWARM_E_UNDO_CONFLICT` unless `--force`).
 - **HTTP Backoff & Rotating Flight Recorder (`observability.mjs`):** Header-only API auth (`x-goog-api-key`), `AbortController` timeouts (`SWARM_E_PROVIDER_TIMEOUT`), jittered retry + `Retry-After` on HTTP `429`/`5xx`, `MAX_TOKENS` truncation checks (`SWARM_E_OUTPUT_TRUNCATED`), and a `2 MiB` rotating JSONL flight log inspectable via `status` and `events`.
 
 ## Requirements
@@ -70,9 +84,9 @@ npx swarm-repo map "Return the official state wildlife hunting regulations URL" 
 npx swarm-repo doctor --smoke
 ```
 
-Run before spending model tokens to verify runtime hooks, module-graph resolution, baseline diagnostics, auto-detected test runner (`vitest`, `jest`, `node:test`, `pytest`, or `unittest`), and same-filesystem `O(1)` hardlink staging.
+Run before spending model tokens to verify runtime hooks, module-graph resolution, baseline diagnostics, active `air_traffic` peer claims, auto-detected test runner (`vitest`, `jest`, `node:test`, `pytest`, or `unittest`), and same-filesystem `O(1)` hardlink staging.
 
-### Onboard a repository for team-portable Model Context Protocol (MCP) + skill routing (zero API key required)
+### Onboard a repository for team-portable MCP + skill routing (zero API key required)
 
 ```sh
 npx swarm-repo init --portable
@@ -90,7 +104,7 @@ npx swarm-repo run "Refactor quote_engine to multi-currency breakdowns and add C
 
 Calling structured JSON endpoints directly strips the `~12.5k`-token per-subagent tool-schema header down to `~3.8k` input tokens per nanobot (`57.7k` uncached input tokens across a 15-nanobot wave on a 220-file repo instead of `246.1k`), and recruits migration nanobots automatically for downstream callers broken by a contract refactor.
 
-### Inspect live transactions, flight-recorder events, or roll back a committed wave
+### Inspect live transactions, peer claims, flight-recorder events, or roll back a committed wave
 
 ```sh
 npx swarm-repo status --repo .
@@ -98,7 +112,7 @@ npx swarm-repo events --repo . --limit 30
 npx swarm-repo undo --repo .
 ```
 
-Use `status` and `events` to inspect active `tx_id` versions, WAL commit receipts, and typed `SWARM_E_*` diagnostics; run `undo` to roll back the latest committed wave in `< 20 ms` without touching files edited by hand afterward.
+Use `status` and `events` to inspect active `tx_id` versions, `air_traffic` peer radar, WAL commit receipts, and typed `SWARM_E_*` diagnostics; run `undo` to roll back the latest committed wave in `< 20 ms` without touching files edited by hand afterward.
 
 ### Zero-key MCP server for logged-in coding agents & concurrent sessions
 
@@ -108,15 +122,16 @@ npx swarm-repo mcp --repo .
 
 Exposes JSON-RPC 2.0 `stdio` tools backed by the warm RAM daemon:
 
-- `swarm_doctor`: Verify module-graph config, baseline cleanliness, and detected Vitest/Jest/`node:test`/`pytest`/`unittest` runner before starting a wave.
-- `swarm_ticket_slice`: Cut 100-220+ file `.d.ts` or `.pyi` planning prompts by `88-90%` while keeping 1-hop contract neighbors intact.
-- `swarm_overlay_check`: Catch cross-file type, syntax, and import errors across the repository in `~20-60 ms` of RAM (or advance a durable `tx_id` with `expected_version` CAS) before writing to disk.
+- `swarm_doctor`: Verify module-graph config, baseline cleanliness, active `air_traffic` peer radar, and detected Vitest/Jest/`node:test`/`pytest`/`unittest` runner before starting a wave.
+- `swarm_ticket_slice`: Cut 100-220+ file `.d.ts` or `.pyi` planning prompts by `88-90%` while keeping 1-hop contract neighbors intact and broadcasting active `air_traffic` peer claims.
+- `swarm_claim`: Lock target files and sub-file shard keys in `< 5 ms` with an explicit task intent (`tx_id: "auto"` or task-scoped ID), returning `SWARM_E_CLAIM_CONFLICT` before model tokens are spent if a peer window holds an overlapping target.
+- `swarm_overlay_check`: Catch cross-file type, syntax, and import errors across the repository in `~20-60 ms` of RAM (or advance an owner-leased `tx_id` with `expected_version` CAS) before writing to disk.
 - `swarm_tx_shard`: Accumulate keyed sub-file entries from 10-40 parallel coding or research workers into one shared `.ts`, `.mjs`, `.js`, `.json`, or `.py` file in RAM without whole-file collisions.
 - `swarm_blast_radius`: Pinpoint every unlisted broken caller in RAM immediately after locking a refactored contract stub or `null` deletion tombstone.
 - `swarm_target_slice`: Restrict each Wave 2 nanobot to its `2-4 KB` 1-hop `.d.ts`/`.pyi` + stub neighborhood (`93-95%` smaller prompt), keeping small models focused on their assigned target.
 - `swarm_impact`: Run only the test suites transitively importing edited modules during inner repair loops so feedback stays sub-second.
 - `swarm_tx_compose`: Auto-merge disjoint files across concurrent `tx_id` agent sessions on one checkout and isolate overlapping shared files for 1-turn arbitration.
-- `swarm_verify_and_apply`: Execute tests (plus optional `verify_urls: true` HTTP dead-link verification) inside a copy-on-write hardlink tree and promote through the crash-atomic WAL only when every check passes.
+- `swarm_verify_and_apply`: Execute tests (plus optional `verify_urls: true` HTTP dead-link verification) inside a copy-on-write hardlink tree, serialize promotion through `promote.lock` (auto-rebasing disjoint shard keys across windows), and commit via the crash-atomic WAL only when every check passes.
 - `swarm_undo`: Restore the working tree from the latest WAL commit receipt while protecting any file edited by hand after commit.
-- `swarm_status`: Inspect active durable `tx_id` sessions, recent WAL `commit_receipt` digests, and recent JSONL flight-recorder events.
-- `swarm_tx_clear`: Drop finished or aborted `tx_id` overlays so subsequent sessions check against clean working-tree state.
+- `swarm_status`: Inspect active durable `tx_id` sessions, `air_traffic` peer radar claims, recent WAL `commit_receipt` digests, and recent JSONL flight-recorder events.
+- `swarm_tx_clear`: Drop finished or aborted `tx_id` overlays for the calling window (plus expired leases) without disturbing active sibling agent windows unless `all: true` is passed.

@@ -1,8 +1,8 @@
-// Pure-Node zero-worktree TypeScript, JavaScript/JSX (Vite, Next.js & Vanilla ESM), and Python repository engine (`swarm-repo` v1.7.0).
+// Pure-Node zero-worktree TypeScript, JavaScript/JSX (Vite, Next.js & Vanilla ESM), and Python repository engine (`swarm-repo` v1.7.1).
 // Provides 1-hop AST `.d.ts` / Python signature neighborhood slicing, compiler blast-radius discovery,
 // Vitest / Jest / `node:test` / `pytest` / `unittest` auto-detected hardlink copy-on-write staging,
-// `tx_id` RAM sessions + lock-free sub-file keyed shards (`txShard`), opt-in URL liveness verification,
-// single-pass failure attribution, zero-duplicate Wave 3 promotion, and `doctor` preflight diagnostics.
+// `tx_id` RAM sessions + Air-Traffic Control Tower claims + lock-free sub-file keyed shards (`txShard`),
+// opt-in URL liveness verification, single-pass failure attribution, serializable promotion, and `doctor` preflight diagnostics.
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -11,10 +11,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { detectProjectStack, extractViteConfigPaths } from './adapters.mjs';
-import { SWARM_ERROR_CODES, isDeleteTombstone, normalizeAndValidateOverlay } from './contracts.mjs';
+import { SWARM_ERROR_CODES, isDeleteTombstone, normalizeAndValidateOverlay, withFileLock } from './contracts.mjs';
 import { resolveTsLib, rpcDaemon } from './daemon.mjs';
 import {
   commitOverlayWithWal,
+  getRepoRuntimeDir,
   listWalReceipts,
   readRepoEvents,
   reapOrphanStagingDirs,
@@ -523,6 +524,58 @@ function formatBrokenUrlsSummary(brokenUrls = []) {
     .join(', ');
 }
 
+export function formatAirTrafficBanner(airTraffic, cmt = '//') {
+  if (!airTraffic || !Array.isArray(airTraffic.active_peers) || airTraffic.active_peers.length === 0) {
+    return '';
+  }
+  const peers = airTraffic.active_peers;
+  const lines = [
+    `${cmt} === AIR-TRAFFIC CONTROL TOWER: ${peers.length} ACTIVE CONCURRENT SESSION(S) ON THIS CHECKOUT ===`,
+  ];
+  for (const p of peers.slice(0, 8)) {
+    const who = p.owner ? `owner: ${p.owner}` : 'owner: cli';
+    const age = typeof p.age_s === 'number' ? `; age: ${p.age_s}s` : '';
+    const why = p.intent ? `; intent: "${p.intent}"` : '';
+    const touched = Array.from(new Set([...(p.claimed_files || []), ...(p.staged_files || []), ...(p.files || [])]));
+    const shardEntries = Object.entries(p.sharded_targets || {}).map(
+      ([f, keys]) => `${f}[${(Array.isArray(keys) ? keys : []).slice(0, 6).join(',')}]`
+    );
+    const scopeSummary =
+      touched.length > 0 || shardEntries.length > 0
+        ? [...touched.slice(0, 10), ...shardEntries.slice(0, 6)].join(', ')
+        : '(no files claimed yet)';
+    lines.push(`${cmt} - tx '${p.tx_id}' (${who}${age}${why}) -> ${scopeSummary}`);
+  }
+  lines.push(
+    `${cmt} Register planned targets first via swarm_claim (or swarm_tx_shard for disjoint keys in shared maps) so parallel windows never collide.`
+  );
+  return lines.join('\n');
+}
+
+function isCleanWalHeadOnDisk(repoRoot, relFile) {
+  try {
+    const absFile = path.join(repoRoot, relFile);
+    if (!fs.existsSync(absFile) || !fs.statSync(absFile).isFile()) return false;
+    const walDir = path.join(getRepoRuntimeDir(repoRoot), 'wal');
+    if (!fs.existsSync(walDir)) return false;
+    const walFiles = fs
+      .readdirSync(walDir)
+      .filter((f) => f.startsWith('wal-') && f.endsWith('.json'))
+      .sort()
+      .reverse();
+    for (const wf of walFiles) {
+      const doc = JSON.parse(fs.readFileSync(path.join(walDir, wf), 'utf8'));
+      if (doc?.state !== 'COMMITTED') continue;
+      const entry = (doc.entries || []).find((e) => e && e.rel === relFile);
+      if (!entry) continue;
+      if (entry.action !== 'write' || !entry.next_sha256) return false;
+      const curSha = crypto.createHash('sha256').update(fs.readFileSync(absFile, 'utf8'), 'utf8').digest('hex');
+      return curSha === entry.next_sha256;
+    }
+  } catch {}
+  return false;
+}
+
 export class RepoEngine {
   constructor(repoRoot) {
     this.repo = path.resolve(repoRoot);
@@ -540,23 +593,77 @@ export class RepoEngine {
     return rpcDaemon(this.repo, { op: 'check_overlay', overlay });
   }
 
-  async txPut(txId, overlay = {}, check = true, { expectedVersion = null } = {}) {
-    return rpcDaemon(this.repo, { op: 'tx_put', tx_id: txId, overlay, check, expected_version: expectedVersion });
+  async txClaim(
+    txId,
+    { files = [], shards = {}, owner = null, ownerPid = null, intent = null, allowSharedTx = false, leaseTtlMs = null } = {}
+  ) {
+    return rpcDaemon(this.repo, {
+      op: 'tx_claim',
+      tx_id: txId,
+      files,
+      shards,
+      owner,
+      owner_pid: ownerPid,
+      intent,
+      allow_shared_tx: Boolean(allowSharedTx),
+      lease_ttl_ms: leaseTtlMs,
+    });
+  }
+
+  async txPut(
+    txId,
+    overlay = {},
+    check = true,
+    { expectedVersion = null, owner = null, ownerPid = null, intent = null, allowSharedTx = false, leaseTtlMs = null } = {}
+  ) {
+    return rpcDaemon(this.repo, {
+      op: 'tx_put',
+      tx_id: txId,
+      overlay,
+      check,
+      expected_version: expectedVersion,
+      owner,
+      owner_pid: ownerPid,
+      intent,
+      allow_shared_tx: Boolean(allowSharedTx),
+      lease_ttl_ms: leaseTtlMs,
+    });
   }
 
   async txGet(txId) {
     return rpcDaemon(this.repo, { op: 'tx_get', tx_id: txId });
   }
 
-  async txClear(txId = null) {
-    return rpcDaemon(this.repo, { op: 'tx_clear', tx_id: txId });
+  async txClear(txId = null, { owner = null, forceAll = false, respectActiveOwners = false } = {}) {
+    return rpcDaemon(this.repo, {
+      op: 'tx_clear',
+      tx_id: txId,
+      owner,
+      force_all: Boolean(forceAll),
+      respect_active_owners: Boolean(respectActiveOwners),
+    });
   }
 
-  async txList() {
-    return rpcDaemon(this.repo, { op: 'tx_list' });
+  async txList({ viewerOwner = null } = {}) {
+    return rpcDaemon(this.repo, { op: 'tx_list', viewer_owner: viewerOwner });
   }
 
-  async txShard(txId, { target, shardKey, value, options = {}, check = true, expectedVersion = null } = {}) {
+  async txShard(
+    txId,
+    {
+      target,
+      shardKey,
+      value,
+      options = {},
+      check = true,
+      expectedVersion = null,
+      owner = null,
+      ownerPid = null,
+      intent = null,
+      allowSharedTx = false,
+      leaseTtlMs = null,
+    } = {}
+  ) {
     return rpcDaemon(this.repo, {
       op: 'tx_shard',
       tx_id: txId,
@@ -566,11 +673,76 @@ export class RepoEngine {
       options,
       check,
       expected_version: expectedVersion,
+      owner,
+      owner_pid: ownerPid,
+      intent,
+      allow_shared_tx: Boolean(allowSharedTx),
+      lease_ttl_ms: leaseTtlMs,
     });
   }
 
   async txCompose(txIds = null) {
     return rpcDaemon(this.repo, { op: 'tx_compose', tx_ids: txIds });
+  }
+
+  async _getAirTrafficSafe({ viewerOwner = null, excludeTxId = null } = {}) {
+    try {
+      const txRes = await this.txList({ viewerOwner });
+      let activeSessions = [];
+      let activePeers = [];
+      let rawAirTraffic = null;
+
+      if (txRes && txRes.air_traffic && typeof txRes.air_traffic === 'object') {
+        rawAirTraffic = txRes.air_traffic;
+        activeSessions = Array.isArray(rawAirTraffic.active_sessions) ? [...rawAirTraffic.active_sessions] : [];
+        activePeers = Array.isArray(rawAirTraffic.active_peers) ? [...rawAirTraffic.active_peers] : [];
+      } else if (Array.isArray(txRes?.transactions)) {
+        const now = Date.now();
+        activeSessions = txRes.transactions
+          .filter((t) => t && t.lease_active !== false)
+          .map((t) => {
+            const files = Array.isArray(t.files) ? t.files : [];
+            return {
+              ...t,
+              owner: t.owner ?? null,
+              intent: t.intent ?? null,
+              age_s:
+                typeof t.age_s === 'number'
+                  ? t.age_s
+                  : typeof t.updated_at_ms === 'number'
+                    ? Math.max(0, Math.round((now - t.updated_at_ms) / 1000))
+                    : 0,
+              claimed_files: Array.isArray(t.claimed_files) ? t.claimed_files : [],
+              staged_files: Array.isArray(t.staged_files) ? t.staged_files : files,
+              files,
+              sharded_targets: t.sharded_targets && typeof t.sharded_targets === 'object' ? t.sharded_targets : {},
+            };
+          });
+        activePeers = activeSessions.filter((s) => !(viewerOwner && s.owner && s.owner === viewerOwner));
+      }
+
+      if (excludeTxId) {
+        activePeers = activePeers.filter((s) => s && s.tx_id !== excludeTxId);
+      }
+
+      return {
+        ...(rawAirTraffic || {}),
+        active_session_count:
+          rawAirTraffic && typeof rawAirTraffic.active_session_count === 'number'
+            ? rawAirTraffic.active_session_count
+            : activeSessions.length,
+        active_peer_count: activePeers.length,
+        active_sessions: activeSessions,
+        active_peers: activePeers,
+      };
+    } catch {
+      return {
+        active_session_count: 0,
+        active_peer_count: 0,
+        active_sessions: [],
+        active_peers: [],
+      };
+    }
   }
 
   async _getBaselineErrorSet() {
@@ -916,7 +1088,11 @@ export class RepoEngine {
     return out;
   }
 
-  async sliceForTicket(ticketText, idx = null, { maxSeedFiles = 18, maxReverseFanout = 8 } = {}) {
+  async sliceForTicket(
+    ticketText,
+    idx = null,
+    { maxSeedFiles = 18, maxReverseFanout = 8, viewerOwner = null, excludeTxId = null } = {}
+  ) {
     const indexObj = idx || (await this.index());
     const files = indexObj.files || {};
     const srcFiles = {};
@@ -925,13 +1101,18 @@ export class RepoEngine {
     }
     const fullMap = await this.compactRepoMap(indexObj, false);
     const allSrcKeys = Object.keys(srcFiles).sort();
+    const airTraffic = await this._getAirTrafficSafe({ viewerOwner, excludeTxId });
+    const sliceCmt = allSrcKeys.length > 0 && allSrcKeys.every((k) => k.endsWith('.py')) ? '#' : '//';
+    const banner = formatAirTrafficBanner(airTraffic, sliceCmt);
     if (allSrcKeys.length <= 16) {
+      const finalText = banner ? `${banner}\n\n${fullMap}` : fullMap;
       return {
-        text: fullMap,
+        text: finalText,
         selected_files: allSrcKeys,
         total_src_files: allSrcKeys.length,
         full_chars: fullMap.length,
-        sliced_chars: fullMap.length,
+        sliced_chars: finalText.length,
+        air_traffic: airTraffic,
       };
     }
 
@@ -1049,16 +1230,23 @@ export class RepoEngine {
     }
 
     const slicedText = blocks.join('\n\n');
+    const finalText = banner ? `${banner}\n\n${slicedText}` : slicedText;
     return {
-      text: slicedText,
+      text: finalText,
       selected_files: ordered,
       total_src_files: allSrcKeys.length,
       full_chars: fullMap.length,
-      sliced_chars: slicedText.length,
+      sliced_chars: finalText.length,
+      air_traffic: airTraffic,
     };
   }
 
-  async sliceForTargets(targetPaths, stubs = {}, idx = null, { includeImporters = true, maxImporters = 4 } = {}) {
+  async sliceForTargets(
+    targetPaths,
+    stubs = {},
+    idx = null,
+    { includeImporters = true, maxImporters = 4, viewerOwner = null, excludeTxId = null } = {}
+  ) {
     const indexObj = idx || (await this.index());
     const files = indexObj.files || {};
     const knownMap = { ...files, ...(stubs || {}) };
@@ -1181,9 +1369,34 @@ export class RepoEngine {
       }
     }
 
+    const airTraffic = await this._getAirTrafficSafe({ viewerOwner, excludeTxId });
     const allPy = targets.length > 0 && targets.every((t) => t.endsWith('.py'));
     const secCmt = allPy ? '#' : '//';
     const sections = [];
+    const peerWarnings = [];
+    for (const t of targets) {
+      const overlappingPeers = [];
+      for (const p of airTraffic.active_peers || []) {
+        const peerFiles = new Set([
+          ...(p.claimed_files || []),
+          ...(p.staged_files || []),
+          ...(p.files || []),
+          ...Object.keys(p.sharded_targets || {}),
+        ]);
+        if (peerFiles.has(t)) {
+          const ownerNote = p.owner ? ` (owner: ${p.owner})` : '';
+          overlappingPeers.push(`'${p.tx_id}'${ownerNote}`);
+        }
+      }
+      if (overlappingPeers.length > 0) {
+        peerWarnings.push(
+          `${secCmt} WARNING [AIR-TRAFFIC]: Target '${t}' is actively claimed/staged by peer session ${overlappingPeers.join(', ')}. Use swarm_tx_shard for disjoint keys or coordinate targets before writing.`
+        );
+      }
+    }
+    if (peerWarnings.length > 0) {
+      sections.push(peerWarnings.join('\n'));
+    }
     if (siblingTestHints.length > 0) {
       sections.push(Array.from(new Set(siblingTestHints)).join('\n\n'));
     }
@@ -1199,6 +1412,7 @@ export class RepoEngine {
       targets,
       included_files: allRelevant,
       chars: text.length,
+      air_traffic: airTraffic,
     };
   }
 
@@ -1940,164 +2154,35 @@ export class RepoEngine {
       allowEnvFiles = false,
       txId = null,
       expectedVersion = null,
+      owner = null,
+      allowSharedTx = false,
       correlationId = null,
       _testFailAtWriteIndex = -1,
     } = {}
   ) {
-    let effectiveOverlay = overlay || {};
+    const promoteLockPath = path.join(getRepoRuntimeDir(this.repo), 'promote.lock');
+    const lockBudgetMs = Math.max(360_000, (parseDurationMs(timeoutMs) || DEFAULT_VITEST_JEST_TIMEOUT_MS) + 60_000);
+    return withFileLock(
+      promoteLockPath,
+      async () => {
+        let effectiveOverlay = overlay || {};
+        let rebasedShards = [];
 
-    // 1. Transaction confirmation, CAS version guard, and stale-base disk-drift check
-    if (txId) {
-      const tx = await this.txGet(txId);
-      if (!tx.exists) {
-        recordRepoEvent(this.repo, 'apply.blocked', {
-          ok: false,
-          error_code: SWARM_ERROR_CODES.TX_NOT_FOUND,
-          tx_id: txId,
-        });
-        return {
-          ok: false,
-          error_code: SWARM_ERROR_CODES.TX_NOT_FOUND,
-          stage: 'tx_lookup',
-          tx_id: txId,
-          error: `Transaction '${txId}' does not exist or was already cleared. Refusing to apply an empty overlay.`,
-          overlay_errors: [],
-          downstream_errors: [],
-          test_passed: 0,
-          test_failed: 0,
-          attributed_failures: [],
-        };
-      }
-      if (expectedVersion !== null && expectedVersion !== undefined && tx.version !== Number(expectedVersion)) {
-        recordRepoEvent(this.repo, 'apply.blocked', {
-          ok: false,
-          error_code: SWARM_ERROR_CODES.TX_CAS_MISMATCH,
-          tx_id: txId,
-          expected_version: Number(expectedVersion),
-          actual_version: tx.version,
-        });
-        return {
-          ok: false,
-          error_code: SWARM_ERROR_CODES.TX_CAS_MISMATCH,
-          stage: 'tx_cas',
-          tx_id: txId,
-          expected_version: Number(expectedVersion),
-          actual_version: tx.version,
-          error: `Transaction '${txId}' version changed (expected ${expectedVersion}, actual ${tx.version}). Re-read state before applying.`,
-          overlay_errors: [],
-          downstream_errors: [],
-          test_passed: 0,
-          test_failed: 0,
-          attributed_failures: [],
-        };
-      }
-      if (!allowStale && (tx.stale_disk_conflicts || []).length > 0) {
-        recordRepoEvent(this.repo, 'apply.blocked', {
-          ok: false,
-          error_code: SWARM_ERROR_CODES.STALE_BASE,
-          tx_id: txId,
-          stale_files: tx.stale_disk_conflicts.map((s) => s.file),
-        });
-        return {
-          ok: false,
-          error_code: SWARM_ERROR_CODES.STALE_BASE,
-          stage: 'stale_base_guard',
-          tx_id: txId,
-          stale_disk_conflicts: tx.stale_disk_conflicts,
-          error: `Refusing to apply tx '${txId}' because ${tx.stale_disk_conflicts.length} base file(s) changed on disk after the transaction opened (${tx.stale_disk_conflicts.map((s) => s.file).join(', ')}). Pass --allow-stale (allow_stale: true) to override.`,
-          overlay_errors: [],
-          downstream_errors: [],
-          test_passed: 0,
-          test_failed: 0,
-          attributed_failures: [],
-        };
-      }
-      effectiveOverlay = { ...(tx.overlay || {}), ...(overlay || {}) };
-    }
-
-    // 2. Sandbox & payload validation
-    const val = normalizeAndValidateOverlay(this.repo, effectiveOverlay, { allowEnvFiles });
-    if (!val.ok) {
-      recordRepoEvent(this.repo, 'apply.blocked', {
-        ok: false,
-        error_code: val.error_code,
-        tx_id: txId,
-      });
-      return {
-        ...val,
-        overlay_errors: [],
-        downstream_errors: [],
-        test_passed: 0,
-        test_failed: 0,
-        attributed_failures: [],
-      };
-    }
-    const cleanOverlay = val.normalized;
-
-    // 3. Git dirty-file overwrite guard
-    if (!allowDirty) {
-      const dirtyFiles = this.findDirtyOverlayTargets(cleanOverlay);
-      if (dirtyFiles.length > 0) {
-        recordRepoEvent(this.repo, 'apply.blocked', {
-          ok: false,
-          error_code: SWARM_ERROR_CODES.DIRTY_WORKTREE,
-          tx_id: txId,
-          dirty_files: dirtyFiles,
-        });
-        return {
-          ok: false,
-          error_code: SWARM_ERROR_CODES.DIRTY_WORKTREE,
-          stage: 'dirty_worktree_guard',
-          dirty_files: dirtyFiles,
-          error: `Refusing to overwrite ${dirtyFiles.length} uncommitted file(s) in working tree (${dirtyFiles.join(', ')}). Commit or stash your edits first, or pass --allow-dirty (allow_dirty: true) to override.`,
-          overlay_errors: [],
-          downstream_errors: [],
-          test_passed: 0,
-          test_failed: 0,
-          attributed_failures: [],
-        };
-      }
-    }
-
-    // 4. Incremental or full copy-on-write staging verification
-    let baseResult = null;
-    let extraFlags = {};
-    if (priorVerification && priorVerification.ok && !testFiles) {
-      const alreadySet = new Set(priorVerification.verified_test_files || []);
-      const deletedSet = new Set(val.deletions);
-      const overlayTests = Object.keys(val.writes).filter(
-        (f) => !f.endsWith('.d.ts') && (TEST_FILE_RE.test(f) || isPythonTestPath(f))
-      );
-      const allExpected = Array.from(
-        new Set([...RepoEngine.discoverTestFiles(this.repo).filter((f) => !deletedSet.has(f)), ...overlayTests])
-      ).sort();
-      const remaining = allExpected.filter((f) => !alreadySet.has(f));
-
-      if (remaining.length === 0) {
-        let lateUrlPatch = {};
-        if (verifyUrls === true && !priorVerification.url_verification) {
-          const tUrl0 = performance.now();
-          const urlCheck = await verifyOverlayUrls(cleanOverlay, { timeoutMs: urlTimeoutMs });
-          if (!urlCheck.ok) {
-            const brokenUrls = Array.isArray(urlCheck.broken_urls) ? urlCheck.broken_urls : [];
-            const elapsedS = Math.round(performance.now() - tUrl0) / 1000;
-            recordRepoEvent(this.repo, 'staging.verified', {
+        // 1. Transaction confirmation, owner lease guard, CAS version guard, and stale-base disk-drift check
+        if (txId) {
+          const tx = await this.txGet(txId);
+          if (!tx.exists) {
+            recordRepoEvent(this.repo, 'apply.blocked', {
               ok: false,
-              error_code: SWARM_ERROR_CODES.TESTS_FAILED,
-              stage: 'url_verification',
-              broken_urls: brokenUrls.length,
-              url_checked_count: urlCheck.checked_count ?? 0,
-              elapsed_s: elapsedS,
+              error_code: SWARM_ERROR_CODES.TX_NOT_FOUND,
+              tx_id: txId,
             });
             return {
               ok: false,
-              error_code: SWARM_ERROR_CODES.TESTS_FAILED,
-              stage: 'url_verification',
-              broken_urls: brokenUrls,
-              url_checked_count: urlCheck.checked_count ?? 0,
-              url_verification: urlCheck,
-              error: `${brokenUrls.length} unreachable URL(s) in overlay: ${formatBrokenUrlsSummary(brokenUrls)}`,
-              elapsed_s: elapsedS,
+              error_code: SWARM_ERROR_CODES.TX_NOT_FOUND,
+              stage: 'tx_lookup',
+              tx_id: txId,
+              error: `Transaction '${txId}' does not exist or was already cleared. Refusing to apply an empty overlay.`,
               overlay_errors: [],
               downstream_errors: [],
               test_passed: 0,
@@ -2105,91 +2190,270 @@ export class RepoEngine {
               attributed_failures: [],
             };
           }
-          lateUrlPatch = { url_verification: urlCheck };
+          if (!allowSharedTx && tx.owner && owner && tx.owner !== owner && tx.lease_active !== false) {
+            const ownerMismatchCode = SWARM_ERROR_CODES.TX_OWNER_MISMATCH || 'SWARM_E_TX_OWNER_MISMATCH';
+            recordRepoEvent(this.repo, 'apply.blocked', {
+              ok: false,
+              error_code: ownerMismatchCode,
+              tx_id: txId,
+              active_owner: tx.owner,
+              requested_owner: owner,
+            });
+            return {
+              ok: false,
+              error_code: ownerMismatchCode,
+              stage: 'tx_owner_guard',
+              tx_id: txId,
+              active_owner: tx.owner,
+              requested_owner: owner,
+              error: `Refusing to apply tx '${txId}' owned by active session '${tx.owner}' from caller '${owner}'. Use a distinct tx_id per agent window or pass allowSharedTx: true (--shared-tx) for coordinated shared transactions.`,
+              overlay_errors: [],
+              downstream_errors: [],
+              test_passed: 0,
+              test_failed: 0,
+              attributed_failures: [],
+            };
+          }
+          if (expectedVersion !== null && expectedVersion !== undefined && tx.version !== Number(expectedVersion)) {
+            recordRepoEvent(this.repo, 'apply.blocked', {
+              ok: false,
+              error_code: SWARM_ERROR_CODES.TX_CAS_MISMATCH,
+              tx_id: txId,
+              expected_version: Number(expectedVersion),
+              actual_version: tx.version,
+            });
+            return {
+              ok: false,
+              error_code: SWARM_ERROR_CODES.TX_CAS_MISMATCH,
+              stage: 'tx_cas',
+              tx_id: txId,
+              expected_version: Number(expectedVersion),
+              actual_version: tx.version,
+              error: `Transaction '${txId}' version changed (expected ${expectedVersion}, actual ${tx.version}). Re-read state before applying.`,
+              overlay_errors: [],
+              downstream_errors: [],
+              test_passed: 0,
+              test_failed: 0,
+              attributed_failures: [],
+            };
+          }
+          if (!allowStale && (tx.stale_disk_conflicts || []).length > 0) {
+            recordRepoEvent(this.repo, 'apply.blocked', {
+              ok: false,
+              error_code: SWARM_ERROR_CODES.STALE_BASE,
+              tx_id: txId,
+              stale_files: tx.stale_disk_conflicts.map((s) => s.file),
+            });
+            return {
+              ok: false,
+              error_code: SWARM_ERROR_CODES.STALE_BASE,
+              stage: 'stale_base_guard',
+              tx_id: txId,
+              stale_disk_conflicts: tx.stale_disk_conflicts,
+              error: `Refusing to apply tx '${txId}' because ${tx.stale_disk_conflicts.length} base file(s) changed on disk after the transaction opened (${tx.stale_disk_conflicts.map((s) => s.file).join(', ')}). Pass --allow-stale (allow_stale: true) to override.`,
+              overlay_errors: [],
+              downstream_errors: [],
+              test_passed: 0,
+              test_failed: 0,
+              attributed_failures: [],
+            };
+          }
+          rebasedShards = Array.isArray(tx.rebased_shards) ? tx.rebased_shards : [];
+          effectiveOverlay = { ...(tx.overlay || {}), ...(overlay || {}) };
         }
-        baseResult = { ...priorVerification, ...lateUrlPatch };
-        extraFlags = { double_stage_skipped: true };
-      } else {
-        const restVer = await this.verifyInStaging(cleanOverlay, {
-          testFiles: remaining,
-          skipTypecheck: true,
-          timeoutMs,
-          projects,
-          verifyUrls: Boolean(verifyUrls) && !priorVerification.url_verification,
-          urlTimeoutMs,
-          allowEnvFiles,
+
+        const rebasedShardFiles = new Set(
+          rebasedShards
+            .map((r) => (typeof r === 'string' ? r : r?.file || r?.target || r?.path || null))
+            .filter(Boolean)
+        );
+
+        // 2. Sandbox & payload validation
+        const val = normalizeAndValidateOverlay(this.repo, effectiveOverlay, { allowEnvFiles });
+        if (!val.ok) {
+          recordRepoEvent(this.repo, 'apply.blocked', {
+            ok: false,
+            error_code: val.error_code,
+            tx_id: txId,
+          });
+          return {
+            ...val,
+            overlay_errors: [],
+            downstream_errors: [],
+            test_passed: 0,
+            test_failed: 0,
+            attributed_failures: [],
+          };
+        }
+        const cleanOverlay = val.normalized;
+
+        // 3. Git dirty-file overwrite guard (exempting files auto-rebased onto a clean WAL commit from a concurrent window)
+        if (!allowDirty) {
+          const rawDirtyFiles = this.findDirtyOverlayTargets(cleanOverlay);
+          const dirtyFiles =
+            rebasedShardFiles.size > 0
+              ? rawDirtyFiles.filter((f) => !(rebasedShardFiles.has(f) && isCleanWalHeadOnDisk(this.repo, f)))
+              : rawDirtyFiles;
+          if (dirtyFiles.length > 0) {
+            recordRepoEvent(this.repo, 'apply.blocked', {
+              ok: false,
+              error_code: SWARM_ERROR_CODES.DIRTY_WORKTREE,
+              tx_id: txId,
+              dirty_files: dirtyFiles,
+            });
+            return {
+              ok: false,
+              error_code: SWARM_ERROR_CODES.DIRTY_WORKTREE,
+              stage: 'dirty_worktree_guard',
+              dirty_files: dirtyFiles,
+              error: `Refusing to overwrite ${dirtyFiles.length} uncommitted file(s) in working tree (${dirtyFiles.join(', ')}). Commit or stash your edits first, or pass --allow-dirty (allow_dirty: true) to override.`,
+              overlay_errors: [],
+              downstream_errors: [],
+              test_passed: 0,
+              test_failed: 0,
+              attributed_failures: [],
+            };
+          }
+        }
+
+        // 4. Incremental or full copy-on-write staging verification
+        let baseResult = null;
+        let extraFlags = {};
+        if (priorVerification && priorVerification.ok && !testFiles && rebasedShards.length === 0) {
+          const alreadySet = new Set(priorVerification.verified_test_files || []);
+          const deletedSet = new Set(val.deletions);
+          const overlayTests = Object.keys(val.writes).filter(
+            (f) => !f.endsWith('.d.ts') && (TEST_FILE_RE.test(f) || isPythonTestPath(f))
+          );
+          const allExpected = Array.from(
+            new Set([...RepoEngine.discoverTestFiles(this.repo).filter((f) => !deletedSet.has(f)), ...overlayTests])
+          ).sort();
+          const remaining = allExpected.filter((f) => !alreadySet.has(f));
+
+          if (remaining.length === 0) {
+            let lateUrlPatch = {};
+            if (verifyUrls === true && !priorVerification.url_verification) {
+              const tUrl0 = performance.now();
+              const urlCheck = await verifyOverlayUrls(cleanOverlay, { timeoutMs: urlTimeoutMs });
+              if (!urlCheck.ok) {
+                const brokenUrls = Array.isArray(urlCheck.broken_urls) ? urlCheck.broken_urls : [];
+                const elapsedS = Math.round(performance.now() - tUrl0) / 1000;
+                recordRepoEvent(this.repo, 'staging.verified', {
+                  ok: false,
+                  error_code: SWARM_ERROR_CODES.TESTS_FAILED,
+                  stage: 'url_verification',
+                  broken_urls: brokenUrls.length,
+                  url_checked_count: urlCheck.checked_count ?? 0,
+                  elapsed_s: elapsedS,
+                });
+                return {
+                  ok: false,
+                  error_code: SWARM_ERROR_CODES.TESTS_FAILED,
+                  stage: 'url_verification',
+                  broken_urls: brokenUrls,
+                  url_checked_count: urlCheck.checked_count ?? 0,
+                  url_verification: urlCheck,
+                  error: `${brokenUrls.length} unreachable URL(s) in overlay: ${formatBrokenUrlsSummary(brokenUrls)}`,
+                  elapsed_s: elapsedS,
+                  overlay_errors: [],
+                  downstream_errors: [],
+                  test_passed: 0,
+                  test_failed: 0,
+                  attributed_failures: [],
+                };
+              }
+              lateUrlPatch = { url_verification: urlCheck };
+            }
+            baseResult = { ...priorVerification, ...lateUrlPatch };
+            extraFlags = { double_stage_skipped: true };
+          } else {
+            const restVer = await this.verifyInStaging(cleanOverlay, {
+              testFiles: remaining,
+              skipTypecheck: true,
+              timeoutMs,
+              projects,
+              verifyUrls: Boolean(verifyUrls) && !priorVerification.url_verification,
+              urlTimeoutMs,
+              allowEnvFiles,
+            });
+            if (!restVer.ok) return restVer;
+            baseResult = {
+              ...restVer,
+              ...(priorVerification.url_verification ? { url_verification: priorVerification.url_verification } : {}),
+              test_passed: (priorVerification.test_passed || 0) + (restVer.test_passed || 0),
+              tests_selected: allExpected.length,
+              tests_total_files: allExpected.length,
+            };
+            extraFlags = { incremental_remaining_suites_only: remaining.length };
+          }
+        } else {
+          const ver = await this.verifyInStaging(cleanOverlay, {
+            testFiles,
+            selective: Boolean(selective),
+            timeoutMs,
+            projects,
+            verifyUrls: Boolean(verifyUrls),
+            urlTimeoutMs,
+            allowEnvFiles,
+          });
+          if (!ver.ok) return ver;
+          baseResult = ver;
+        }
+
+        // 5. Crash-atomic Two-Phase WAL Commit (with automatic rollback on mid-batch fault)
+        const walRes = await commitOverlayWithWal(this.repo, cleanOverlay, {
+          correlationId,
+          txId,
+          failAtWriteIndex: _testFailAtWriteIndex,
         });
-        if (!restVer.ok) return restVer;
-        baseResult = {
-          ...restVer,
-          ...(priorVerification.url_verification ? { url_verification: priorVerification.url_verification } : {}),
-          test_passed: (priorVerification.test_passed || 0) + (restVer.test_passed || 0),
-          tests_selected: allExpected.length,
-          tests_total_files: allExpected.length,
+        if (!walRes.ok) {
+          return {
+            ...walRes,
+            overlay_errors: [],
+            downstream_errors: [],
+            test_passed: baseResult.test_passed || 0,
+            test_failed: 0,
+            attributed_failures: [],
+          };
+        }
+
+        this._baselineErrSet = null;
+
+        if (txId) {
+          await this.txClear(txId, { owner, forceAll: Boolean(allowSharedTx) });
+        }
+
+        return {
+          ...baseResult,
+          ...extraFlags,
+          ok: true,
+          applied_files: walRes.applied_files,
+          deleted_files: walRes.deleted_files,
+          commit_receipt: walRes.commit_receipt,
+          ...(rebasedShards.length > 0 ? { rebased_shards: rebasedShards } : {}),
         };
-        extraFlags = { incremental_remaining_suites_only: remaining.length };
-      }
-    } else {
-      const ver = await this.verifyInStaging(cleanOverlay, {
-        testFiles,
-        selective: Boolean(selective),
-        timeoutMs,
-        projects,
-        verifyUrls: Boolean(verifyUrls),
-        urlTimeoutMs,
-        allowEnvFiles,
-      });
-      if (!ver.ok) return ver;
-      baseResult = ver;
-    }
-
-    // 5. Crash-atomic Two-Phase WAL Commit (with automatic rollback on mid-batch fault)
-    const walRes = await commitOverlayWithWal(this.repo, cleanOverlay, {
-      correlationId,
-      txId,
-      failAtWriteIndex: _testFailAtWriteIndex,
-    });
-    if (!walRes.ok) {
-      return {
-        ...walRes,
-        overlay_errors: [],
-        downstream_errors: [],
-        test_passed: baseResult.test_passed || 0,
-        test_failed: 0,
-        attributed_failures: [],
-      };
-    }
-
-    if (txId) {
-      await this.txClear(txId);
-    }
-
-    return {
-      ...baseResult,
-      ...extraFlags,
-      ok: true,
-      applied_files: walRes.applied_files,
-      deleted_files: walRes.deleted_files,
-      commit_receipt: walRes.commit_receipt,
-    };
+      },
+      { timeoutMs: lockBudgetMs, staleMs: lockBudgetMs, label: 'repo-promote' }
+    );
   }
 
   async undo({ journalId = null, force = false } = {}) {
     return undoWalCommit(this.repo, { journalId, force });
   }
 
-  async status({ eventLimit = 25 } = {}) {
-    const txList = await this.txList();
+  async status({ eventLimit = 25, viewerOwner = null } = {}) {
+    const txList = await this.txList({ viewerOwner });
     return {
       ok: true,
       repo: this.repo,
       active_transactions: txList.transactions || [],
+      air_traffic: txList.air_traffic || null,
       recent_commits: listWalReceipts(this.repo, { limit: 10 }),
       recent_events: readRepoEvents(this.repo, { limit: eventLimit }),
     };
   }
 
-  async doctor({ smoke = false, timeoutMs = null, projects = null } = {}) {
+  async doctor({ smoke = false, timeoutMs = null, projects = null, viewerOwner = null } = {}) {
     const t0 = performance.now();
     const checks = [];
     const nodeVer = process.versions.node;
@@ -2411,6 +2675,21 @@ export class RepoEngine {
           : 'Build caches (.next, .turbo, dist, coverage, .venv, __pycache__) are skipped automatically so staging stays sub-50 ms.',
     });
 
+    let airTraffic = null;
+    if (canRunSmoke) {
+      airTraffic = await this._getAirTrafficSafe({ viewerOwner });
+      checks.push({
+        check: 'air_traffic_control',
+        ok: true,
+        detail:
+          airTraffic.active_peer_count > 0
+            ? `${airTraffic.active_peer_count} concurrent peer session(s) active (${airTraffic.active_peers.map((p) => p.tx_id).join(', ')})`
+            : '0 concurrent peer sessions active on this checkout (shared tower idle)',
+        advice:
+          'Register planned files with swarm_claim (or nanite-swarm claim) before editing so concurrent agent windows detect file overlaps in <5 ms and auto-rebase disjoint shards on apply.',
+      });
+    }
+
     const hasApiKey = Boolean(
       process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.OPENAI_API_KEY
     );
@@ -2437,6 +2716,7 @@ export class RepoEngine {
       repo: this.repo,
       stack,
       elapsed_ms: Math.round((performance.now() - t0) * 10) / 10,
+      air_traffic: airTraffic,
       checks,
     };
   }

@@ -2,6 +2,13 @@
 
 Every published release of `swarm-repo` (and its synchronized mirror `nanite-swarm`), newest first.
 
+## v1.7.1 (2026-12-24)
+
+- **Air-Traffic Control flight-plan claims and live peer radar (`swarm_claim`, `claim`, `SWARM_E_CLAIM_CONFLICT`):** Reserves target files and sub-file shard keys in RAM in `< 5 ms` before code generation starts, returning `SWARM_E_CLAIM_CONFLICT` on overlapping claims and broadcasting automatic `air_traffic` radar banners on `swarm_ticket_slice`, `swarm_doctor`, and `swarm_status` so concurrent agent windows route around active peer tasks before spending generation tokens.
+- **Per-window MCP session callsigns and owner leases (`tx_id: "auto"`, `SWARM_E_TX_OWNER_MISMATCH`):** Each Model Context Protocol (MCP) `stdio` server assigns a unique session owner (`<client>-<pid>-<4hex>`) and auto-scoped cart ID, blocking accidental `"wave1"` cross-window cart collisions with `SWARM_E_TX_OWNER_MISMATCH` and automatically expiring leases if an editor process exits.
+- **Owner-scoped transaction resets (`swarm_tx_clear`, `tx-clear`):** Calling `swarm_tx_clear` without `tx_id` clears only the calling window's transactions (plus expired leases), keeping sibling agent windows intact unless `all: true` (`--all`) is explicitly passed.
+- **Serialized multi-window promotion and disjoint-shard auto-rebase (`promote.lock`):** Serializes concurrent `apply` promotions across open agent windows via `promote.lock` and automatically rebases disjoint `txShard` entries onto newly committed shared files so sequential multi-window shard promotions succeed without false `SWARM_E_STALE_BASE` failures.
+
 ## v1.7.0 (2026-12-24)
 
 - **Sub-file keyed shard map-reduce (`swarm_tx_shard`, `shard`, `map`):** Parallel coding or research workers can now write keyed entries into one shared target file (`.ts`, `.mjs`, `.js`, `.json`, or `.py` URL maps, route tables, barrel exports, and locale dictionaries) in shared memory without whole-file collisions. Concurrent `tx_id` sessions touching disjoint shard keys on the same file auto-merge cleanly via `txCompose`.

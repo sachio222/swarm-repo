@@ -7,7 +7,7 @@ import path from 'node:path';
 import { RepoEngine, extractVitestScriptConfig, findEnclosingWorkspaceRoot } from '../src/engine.mjs';
 import { initRepository } from '../src/init.mjs';
 
-test('swarm-repo v1.7.0 cross-OS daemon, sub-file keyed sharding, zero-config browser ES modules, Python 3 AST waves, WAL apply, and undo', async (t) => {
+test('swarm-repo v1.7.1 cross-OS Air-Traffic Control Tower, sub-file keyed sharding, zero-config browser ES modules, Python 3 AST waves, WAL apply, and undo', async (t) => {
   const parsed = extractVitestScriptConfig({
     scripts: { test: 'vitest run --project node --project browser' },
   });
@@ -98,4 +98,28 @@ test('swarm-repo v1.7.0 cross-OS daemon, sub-file keyed sharding, zero-config br
   const vDoc = await vEng.doctor();
   assert.equal(vDoc.ok, true);
   assert.equal(vDoc.stack.framework, 'vanilla-esm');
+
+  // 3. Air-Traffic Control Tower multi-window claim & owner lease guard (v1.7.1)
+  const claimA = await eng.txClaim('win-a', {
+    files: ['src/math.ts'],
+    owner: 'antigravity-1001-a1b2',
+    intent: 'Refactor math module',
+  });
+  assert.equal(claimA.ok, true);
+  const claimConflict = await eng.txClaim('win-b', {
+    files: ['src/math.ts'],
+    owner: 'claude-code-2002-c3d4',
+    intent: 'Overlapping math edit',
+  });
+  assert.equal(claimConflict.ok, false);
+  assert.equal(claimConflict.error_code, 'SWARM_E_CLAIM_CONFLICT');
+  const ownerHijack = await eng.txPut(
+    'win-a',
+    { 'src/math.ts': 'export const x = 1;\n' },
+    true,
+    { owner: 'claude-code-2002-c3d4' }
+  );
+  assert.equal(ownerHijack.ok, false);
+  assert.equal(ownerHijack.error_code, 'SWARM_E_TX_OWNER_MISMATCH');
+  await eng.txClear(null, { forceAll: true });
 });

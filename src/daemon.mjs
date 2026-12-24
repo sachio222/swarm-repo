@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 // Resident TypeScript, JavaScript/JSX (Vite, Next.js & Vanilla ESM), and Python AST indexer,
-// virtual-filesystem RAM overlay checker, and multi-session `tx_id` + sub-file shard transaction store (`swarm-repo` v1.7.0).
+// virtual-filesystem RAM overlay checker, Air-Traffic Control Tower, and multi-session `tx_id` + sub-file shard transaction store (`swarm-repo` v1.7.1).
 // Supports:
 //   - Standard `tsconfig.json` (including JSONC comments & `extends`)
 //   - Vite solution-style `tsconfig.json` (`"files": []`, `"references": [{ "path": "./tsconfig.app.json" }]`)
 //   - Zero-`tsconfig.json` Vite / React / Vanilla ESM / Node `.js`, `.mjs` & `.jsx` repositories (synthesized in-memory `allowJs` AST graph + link checker)
 //   - `vite.config.{ts,mts,js,mjs}` `resolve.alias` mappings
 //   - First-class zero-pip Python stdlib `ast` indexing & RAM overlay checking (`adapter === 'python'`)
-//   - Lock-free sub-file keyed shards (`txShard` + durable `txstore.json` + zero-conflict `txCompose` shard auto-merge)
+//   - Lock-free sub-file keyed shards (`txShard` + durable `txstore.json` + zero-conflict `txCompose` shard auto-merge + algebraic shard auto-rebase)
+//   - Multi-window Air-Traffic Control leases (`txClaim`, owner/PID lease guards, dead-PID release, peer conflict radar)
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -22,6 +23,7 @@ import {
   MAX_RPC_FRAME_BYTES,
   SWARM_ERROR_CODES,
   isDeleteTombstone,
+  isPidAlive,
   normalizeAndValidateOverlay,
   withFileLock,
 } from './contracts.mjs';
@@ -33,6 +35,7 @@ const SELF_PATH = fileURLToPath(import.meta.url);
 const SELF_DIR = path.dirname(SELF_PATH);
 const SELF_HASH = crypto.createHash('sha1').update(fs.readFileSync(SELF_PATH)).digest('hex').slice(0, 8);
 const IDLE_MS = 180_000;
+const DEFAULT_LEASE_TTL_MS = 30 * 60 * 1000; // 30m active Air-Traffic Control lease window
 const CODE_EXT_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
 const JS_ONLY_EXT_RE = /\.(js|jsx|mjs|cjs)$/i;
 const NON_CODE_ASSET_RE = /\.(css|scss|sass|less|json|svg|png|jpe?g|webp|gif|avif|ico|woff2?|ttf|eot|wasm|mp3|mp4|webm|wav)(\?.*)?$/i;
@@ -225,6 +228,19 @@ export function createRepoDaemonEngine(realTsLib) {
     return path.join(getRepoRuntimeDir(repoRoot), 'txstore.json');
   }
 
+  function serializeClaimedShards(claimedShardsMap) {
+    const out = {};
+    if (!(claimedShardsMap instanceof Map)) return out;
+    for (const rel of Array.from(claimedShardsMap.keys()).sort()) {
+      const set = claimedShardsMap.get(rel);
+      const arr = Array.from(set || [])
+        .filter((k) => typeof k === 'string' && k.length > 0)
+        .sort();
+      if (arr.length > 0) out[rel] = arr;
+    }
+    return out;
+  }
+
   function persistRepoTxs(repoRoot, txsMap) {
     try {
       const serial = {};
@@ -248,6 +264,12 @@ export function createRepoDaemonEngine(realTsLib) {
           state: entry.state || 'OPEN',
           createdAtMs: entry.createdAtMs || entry.updatedAtMs,
           updatedAtMs: entry.updatedAtMs,
+          owner: entry.owner ? String(entry.owner) : null,
+          ownerPid: Number.isInteger(entry.ownerPid) && entry.ownerPid > 0 ? Number(entry.ownerPid) : null,
+          intent: entry.intent ? String(entry.intent) : null,
+          leaseTtlMs: Number(entry.leaseTtlMs) > 0 ? Number(entry.leaseTtlMs) : DEFAULT_LEASE_TTL_MS,
+          claimed_files: entry.claimedFiles instanceof Set ? Array.from(entry.claimedFiles).sort() : [],
+          claimed_shards: serializeClaimedShards(entry.claimedShards),
           files: filesObj,
           shards: shardsObj,
         };
@@ -285,11 +307,33 @@ export function createRepoDaemonEngine(realTsLib) {
                 });
               }
             }
+            const claimedFiles = new Set(
+              Array.isArray(item.claimed_files)
+                ? item.claimed_files.filter((f) => typeof f === 'string' && f.trim().length > 0)
+                : []
+            );
+            const claimedShards = new Map();
+            if (item.claimed_shards && typeof item.claimed_shards === 'object' && !Array.isArray(item.claimed_shards)) {
+              for (const [rel, keys] of Object.entries(item.claimed_shards)) {
+                if (Array.isArray(keys)) {
+                  const kset = new Set(keys.filter((k) => typeof k === 'string' && k.trim().length > 0));
+                  if (kset.size > 0) claimedShards.set(rel, kset);
+                }
+              }
+            }
+            const rawPid = item.ownerPid ?? item.owner_pid;
+            const rawTtl = item.leaseTtlMs ?? item.lease_ttl_ms;
             m.set(id, {
               version: Number(item.version || 1),
               state: String(item.state || 'OPEN'),
               createdAtMs: Number(item.createdAtMs || now),
               updatedAtMs: Number(item.updatedAtMs || now),
+              owner: item.owner ? String(item.owner) : null,
+              ownerPid: Number.isInteger(rawPid) && rawPid > 0 ? Number(rawPid) : null,
+              intent: item.intent ? String(item.intent) : null,
+              leaseTtlMs: Number(rawTtl) > 0 ? Number(rawTtl) : DEFAULT_LEASE_TTL_MS,
+              claimedFiles,
+              claimedShards,
               files: fmap,
               shards: smap,
             });
@@ -298,6 +342,299 @@ export function createRepoDaemonEngine(realTsLib) {
       }
     }
     return m;
+  }
+
+  function isTxLeaseActive(entry, now = Date.now()) {
+    if (!entry) return false;
+    if (entry.ownerPid && Number.isInteger(entry.ownerPid) && !isPidAlive(entry.ownerPid)) {
+      return false;
+    }
+    const ttl = Number(entry.leaseTtlMs) > 0 ? Number(entry.leaseTtlMs) : DEFAULT_LEASE_TTL_MS;
+    return now - Number(entry.updatedAtMs || 0) <= ttl;
+  }
+
+  function summarizeTxEntry(id, entry, now = Date.now()) {
+    const claimedFiles = Array.from(entry.claimedFiles || []).sort();
+    const stagedFiles = Array.from(entry.files.keys()).sort();
+    const shardMap = new Map();
+    if (entry.claimedShards instanceof Map) {
+      for (const [rel, keySet] of entry.claimedShards.entries()) {
+        if (!keySet || keySet.size === 0) continue;
+        if (!shardMap.has(rel)) shardMap.set(rel, new Set());
+        const dst = shardMap.get(rel);
+        for (const k of keySet) dst.add(k);
+      }
+    }
+    if (entry.shards instanceof Map) {
+      for (const [rel, bucket] of entry.shards.entries()) {
+        const keys = Object.keys(bucket?.entries || {}).filter((k) => bucket.entries[k] !== undefined);
+        if (keys.length === 0) continue;
+        if (!shardMap.has(rel)) shardMap.set(rel, new Set());
+        const dst = shardMap.get(rel);
+        for (const k of keys) dst.add(k);
+      }
+    }
+    const shardedTargets = {};
+    for (const rel of Array.from(shardMap.keys()).sort()) {
+      const arr = Array.from(shardMap.get(rel)).sort();
+      if (arr.length > 0) shardedTargets[rel] = arr;
+    }
+    return {
+      tx_id: id,
+      version: entry.version,
+      state: entry.state,
+      owner: entry.owner || null,
+      owner_pid: entry.ownerPid || null,
+      intent: entry.intent || null,
+      lease_active: isTxLeaseActive(entry, now),
+      age_s: Math.max(0, Math.round((now - Number(entry.updatedAtMs || now)) / 1000)),
+      updated_at_ms: entry.updatedAtMs,
+      claimed_files: claimedFiles,
+      staged_files: stagedFiles,
+      files: stagedFiles,
+      sharded_files: Object.keys(shardedTargets).sort(),
+      sharded_targets: shardedTargets,
+    };
+  }
+
+  function getAirTrafficSnapshot(repoRoot, { excludeTxId = null, viewerOwner = null } = {}) {
+    const now = Date.now();
+    const activeSessions = [];
+    for (const [id, entry] of getRepoTxs(repoRoot).entries()) {
+      if (!isTxLeaseActive(entry, now)) continue;
+      activeSessions.push(summarizeTxEntry(id, entry, now));
+    }
+    const activePeers = activeSessions.filter((s) => {
+      if (excludeTxId && s.tx_id === excludeTxId) return false;
+      if (viewerOwner && s.owner === viewerOwner) return false;
+      return true;
+    });
+    return {
+      active_session_count: activeSessions.length,
+      active_peer_count: activePeers.length,
+      active_sessions: activeSessions,
+      active_peers: activePeers,
+    };
+  }
+
+  function checkOwnerLease(repoRoot, txId, entry, { owner = null, allowSharedTx = false, t0 = performance.now() } = {}) {
+    if (!entry || allowSharedTx) return null;
+    if (entry.owner && owner && entry.owner !== owner && isTxLeaseActive(entry)) {
+      const suggestedTxId = `${txId}-${fnv1aHex(String(owner)).slice(0, 4)}`;
+      recordRepoEvent(repoRoot, 'tx.owner_mismatch', {
+        ok: false,
+        error_code: SWARM_ERROR_CODES.TX_OWNER_MISMATCH,
+        tx_id: txId,
+        active_owner: entry.owner,
+        requested_owner: owner,
+        suggested_tx_id: suggestedTxId,
+      });
+      return {
+        ok: false,
+        error_code: SWARM_ERROR_CODES.TX_OWNER_MISMATCH,
+        stage: 'tx_owner_guard',
+        tx_id: txId,
+        active_owner: entry.owner,
+        requested_owner: owner,
+        active_intent: entry.intent || null,
+        claimed_files: Array.from(entry.claimedFiles || []).sort(),
+        staged_files: Array.from(entry.files.keys()).sort(),
+        suggested_tx_id: suggestedTxId,
+        error: `Transaction '${txId}' is actively owned by another agent session ('${entry.owner}'${entry.intent ? `, intent: "${entry.intent}"` : ''}). Use a distinct tx_id such as '${suggestedTxId}' (or 'auto') so concurrent windows do not overwrite one cart, or pass allow_shared_tx: true (--shared-tx) when workers belong to the same wave.`,
+        elapsed_ms: Math.round((performance.now() - t0) * 10) / 10,
+      };
+    }
+    return null;
+  }
+
+  function createEmptyTxEntry(now = Date.now()) {
+    return {
+      version: 0,
+      state: 'OPEN',
+      createdAtMs: now,
+      updatedAtMs: now,
+      owner: null,
+      ownerPid: null,
+      intent: null,
+      leaseTtlMs: DEFAULT_LEASE_TTL_MS,
+      claimedFiles: new Set(),
+      claimedShards: new Map(),
+      files: new Map(),
+      shards: new Map(),
+    };
+  }
+
+  function ensureTxEntryCollections(entry) {
+    if (!(entry.files instanceof Map)) entry.files = new Map();
+    if (!(entry.shards instanceof Map)) entry.shards = new Map();
+    if (!(entry.claimedFiles instanceof Set)) entry.claimedFiles = new Set(entry.claimedFiles || []);
+    if (!(entry.claimedShards instanceof Map)) entry.claimedShards = new Map();
+    if (!(Number(entry.leaseTtlMs) > 0)) entry.leaseTtlMs = DEFAULT_LEASE_TTL_MS;
+  }
+
+  function applyEntryLeaseMetadata(
+    entry,
+    { owner = null, ownerPid = null, intent = null, leaseTtlMs = null } = {},
+    wasLeaseActive = true
+  ) {
+    const validPid = Number.isInteger(ownerPid) && ownerPid > 0 ? Number(ownerPid) : null;
+    if (owner) {
+      if (!entry.owner || !wasLeaseActive) {
+        entry.owner = String(owner);
+        entry.ownerPid = validPid;
+      } else if (entry.owner === String(owner) && validPid !== null) {
+        entry.ownerPid = validPid;
+      }
+    } else if (!wasLeaseActive) {
+      entry.ownerPid = validPid;
+    } else if (!entry.owner && validPid !== null) {
+      entry.ownerPid = validPid;
+    }
+    if (intent) {
+      entry.intent = String(intent);
+    }
+    if (Number(leaseTtlMs) > 0) {
+      entry.leaseTtlMs = Number(leaseTtlMs);
+    } else if (!(Number(entry.leaseTtlMs) > 0)) {
+      entry.leaseTtlMs = DEFAULT_LEASE_TTL_MS;
+    }
+  }
+
+  function extractKeyFootprint(origTxt, strippedTxt) {
+    const norm = (s) =>
+      String(s || '')
+        .replace(/\{\s*\}(;?)/g, '{\n}$1')
+        .split(/\r?\n/)
+        .map((l) => l.trim().replace(/,\s*$/, ''))
+        .filter(Boolean);
+    const strippedCounts = new Map();
+    for (const ln of norm(strippedTxt)) {
+      strippedCounts.set(ln, (strippedCounts.get(ln) || 0) + 1);
+    }
+    const removed = [];
+    for (const ln of norm(origTxt)) {
+      const c = strippedCounts.get(ln) || 0;
+      if (c > 0) {
+        strippedCounts.set(ln, c - 1);
+      } else {
+        removed.push(ln);
+      }
+    }
+    return removed.sort().join('\n');
+  }
+
+  function tryRebaseShardedEntry(repoRoot, txs, entry) {
+    const rebased = [];
+    if (!entry || !(entry.files instanceof Map) || !(entry.shards instanceof Map)) return rebased;
+
+    for (const [rel, meta] of entry.files.entries()) {
+      if (!meta || meta.sharded !== true || meta.deleted || !entry.shards.has(rel)) continue;
+      const abs = path.resolve(repoRoot, rel);
+      const diskExists = fs.existsSync(abs) && fs.statSync(abs).isFile();
+      if (!diskExists) continue;
+      const curDiskContent = fs.readFileSync(abs, 'utf8');
+      const curHash = fnv1aHex(curDiskContent);
+      if (curHash === meta.baseHash) continue;
+
+      const bucket = entry.shards.get(rel);
+      if (!bucket || typeof bucket !== 'object') continue;
+      const oldBase = bucket.baseContent;
+      const opts = bucket.options || {};
+      const entries = bucket.entries || {};
+      const keys = Object.keys(entries).filter((k) => entries[k] !== undefined);
+
+      try {
+        const orig0 =
+          oldBase === null || oldBase === undefined
+            ? ''
+            : String(assembleShardedContent({ targetPath: rel, baseContent: oldBase, shards: {}, options: opts }) ?? '');
+        const orig1 = String(
+          assembleShardedContent({ targetPath: rel, baseContent: curDiskContent, shards: {}, options: opts }) ?? ''
+        );
+        let conflict = false;
+
+        for (const k of keys) {
+          const strip0 =
+            oldBase === null || oldBase === undefined
+              ? ''
+              : String(
+                  assembleShardedContent({
+                    targetPath: rel,
+                    baseContent: oldBase,
+                    shards: { [k]: null },
+                    options: opts,
+                  }) ?? ''
+                );
+          const strip1 = String(
+            assembleShardedContent({
+              targetPath: rel,
+              baseContent: curDiskContent,
+              shards: { [k]: null },
+              options: opts,
+            }) ?? ''
+          );
+          const wasIn0 = strip0 !== orig0;
+          const isIn1 = strip1 !== orig1;
+          const withKOn1 = String(
+            assembleShardedContent({
+              targetPath: rel,
+              baseContent: curDiskContent,
+              shards: { [k]: entries[k] },
+              options: opts,
+            }) ?? ''
+          );
+
+          if (!wasIn0 && !isIn1) {
+            // Disjoint key: safe
+          } else if (!wasIn0 && isIn1) {
+            if (withKOn1 !== orig1) {
+              conflict = true;
+              break;
+            }
+          } else if (wasIn0 && !isIn1) {
+            const isTombstone =
+              entries[k] === null ||
+              Boolean(entries[k] && typeof entries[k] === 'object' && entries[k].__deleted === true);
+            if (!isTombstone) {
+              conflict = true;
+              break;
+            }
+          } else {
+            const foot0 = extractKeyFootprint(orig0, strip0);
+            const foot1 = extractKeyFootprint(orig1, strip1);
+            if (foot0 !== foot1 && withKOn1 !== orig1) {
+              conflict = true;
+              break;
+            }
+          }
+        }
+
+        if (!conflict) {
+          const reassembled = String(
+            assembleShardedContent({
+              targetPath: rel,
+              baseContent: curDiskContent,
+              shards: entries,
+              options: opts,
+            }) ?? ''
+          );
+          if (Buffer.byteLength(reassembled, 'utf8') <= MAX_OVERLAY_FILE_BYTES) {
+            bucket.baseContent = curDiskContent;
+            meta.content = reassembled;
+            meta.baseHash = curHash;
+            rebased.push(rel);
+          }
+        }
+      } catch {
+        continue;
+      }
+    }
+
+    if (rebased.length > 0) {
+      persistRepoTxs(repoRoot, txs);
+      recordRepoEvent(repoRoot, 'tx.shards_rebased', { ok: true, rebased_files: rebased });
+    }
+    return rebased;
   }
 
   function parseRepoConfig(repoRoot, extraOverlayAbsPaths = [], deletedAbsSet = null) {
@@ -835,7 +1172,7 @@ export function createRepoDaemonEngine(realTsLib) {
       if (sf.isDeclarationFile) {
         dts = sf.text.trim();
       } else if (synthesizedJsMode || (!options.checkJs && JS_ONLY_EXT_RE.test(abs))) {
-        // Fast AST export header extraction (~0.05 ms/file) — skips full typechecker init on untyped JS/JSX repos!
+        // Fast AST export header extraction (~0.05 ms/file): skips full typechecker init on untyped JS/JSX repos!
         dts = extractExportHeaderFallback(sf);
       } else {
         program.emit(
@@ -1318,19 +1655,32 @@ declare const jest: Record<string, any>;
   }
 
   function hasCrossTxFileConflict(entry, otherEntry, rel) {
-    if (!entry.files.has(rel) || !otherEntry.files.has(rel)) return false;
-    const bothSharded =
-      entry.shards instanceof Map &&
-      otherEntry.shards instanceof Map &&
-      entry.shards.has(rel) &&
-      otherEntry.shards.has(rel);
-    if (bothSharded) {
+    if (!entry || !otherEntry || !(entry.files instanceof Map) || !entry.files.has(rel)) return false;
+    const entrySharded = entry.shards instanceof Map && entry.shards.has(rel);
+    const otherHasFile = otherEntry.files instanceof Map && otherEntry.files.has(rel);
+    const otherSharded = otherEntry.shards instanceof Map && otherEntry.shards.has(rel);
+    const otherWholeClaim = otherEntry.claimedFiles instanceof Set && otherEntry.claimedFiles.has(rel);
+    const otherClaimedShardSet =
+      otherEntry.claimedShards instanceof Map ? otherEntry.claimedShards.get(rel) : null;
+    const otherHasClaimedShards = Boolean(otherClaimedShardSet && otherClaimedShardSet.size > 0);
+
+    if (!otherHasFile && !otherWholeClaim && !otherHasClaimedShards && !otherSharded) {
+      return false;
+    }
+
+    if (entrySharded) {
+      if (otherWholeClaim || (otherHasFile && !otherSharded)) {
+        return true;
+      }
       const b1 = entry.shards.get(rel);
-      const b2 = otherEntry.shards.get(rel);
       const e1 = b1?.entries || {};
-      const e2 = b2?.entries || {};
+      const e2 = otherSharded ? otherEntry.shards.get(rel)?.entries || {} : {};
       for (const [k, v1] of Object.entries(e1)) {
-        if (Object.prototype.hasOwnProperty.call(e2, k)) {
+        if (v1 === undefined) continue;
+        if (otherClaimedShardSet && otherClaimedShardSet.has(k)) {
+          return true;
+        }
+        if (Object.prototype.hasOwnProperty.call(e2, k) && e2[k] !== undefined) {
           if (JSON.stringify(v1) !== JSON.stringify(e2[k])) {
             return true;
           }
@@ -1338,25 +1688,292 @@ declare const jest: Record<string, any>;
       }
       return false;
     }
-    const meta = entry.files.get(rel);
-    const om = otherEntry.files.get(rel);
-    return om.content !== meta.content || Boolean(om.deleted) !== Boolean(meta.deleted);
+
+    if (otherWholeClaim || otherHasClaimedShards || otherSharded) {
+      return true;
+    }
+    if (otherHasFile) {
+      const meta = entry.files.get(rel);
+      const om = otherEntry.files.get(rel);
+      return om.content !== meta.content || Boolean(om.deleted) !== Boolean(meta.deleted);
+    }
+    return false;
   }
 
   function computeCrossTxConflicts(txs, txId, entry) {
     const conflicts = [];
+    const now = Date.now();
     for (const [otherId, otherEntry] of txs.entries()) {
-      if (otherId === txId) continue;
+      if (otherId === txId || !isTxLeaseActive(otherEntry, now)) continue;
       for (const rel of entry.files.keys()) {
         if (hasCrossTxFileConflict(entry, otherEntry, rel)) {
-          conflicts.push({ other_tx_id: otherId, tx_id: otherId, file: rel });
+          conflicts.push({
+            other_tx_id: otherId,
+            tx_id: otherId,
+            other_owner: otherEntry.owner || null,
+            other_intent: otherEntry.intent || null,
+            file: rel,
+          });
         }
       }
     }
     return conflicts;
   }
 
-  function txPut(repoArg, txId, overlayObj, check = true, { expectedVersion = null } = {}) {
+  function txClaim(
+    repoArg,
+    txId,
+    { files = [], shards = {}, owner = null, ownerPid = null, intent = null, allowSharedTx = false, leaseTtlMs = null } = {}
+  ) {
+    const t0 = performance.now();
+    if (typeof txId !== 'string' || txId.trim().length === 0) {
+      return {
+        ok: false,
+        error_code: SWARM_ERROR_CODES.OUTPUT_PARSE,
+        stage: 'contract_validation',
+        tx_id: txId ?? null,
+        error: 'txClaim requires a non-empty string txId.',
+        elapsed_ms: Math.round((performance.now() - t0) * 10) / 10,
+      };
+    }
+
+    const rawRepo = path.resolve(repoArg);
+    const repoRoot = fs.existsSync(rawRepo) ? fs.realpathSync(rawRepo) : rawRepo;
+
+    const rawFilesList = Array.isArray(files)
+      ? files
+      : typeof files === 'string' && files.trim().length > 0
+        ? files.split(',').map((s) => s.trim())
+        : [];
+    if (shards !== null && shards !== undefined && (typeof shards !== 'object' || Array.isArray(shards))) {
+      return {
+        ok: false,
+        error_code: SWARM_ERROR_CODES.OUTPUT_PARSE,
+        stage: 'contract_validation',
+        tx_id: txId,
+        error: 'txClaim shards must be an object mapping relative target paths to shard key arrays.',
+        elapsed_ms: Math.round((performance.now() - t0) * 10) / 10,
+      };
+    }
+    const rawShardsObj = shards && typeof shards === 'object' ? shards : {};
+
+    const dummyFilesOverlay = {};
+    for (const f of rawFilesList) {
+      dummyFilesOverlay[typeof f === 'string' ? f : String(f ?? '')] = '';
+    }
+    const filesVal = normalizeAndValidateOverlay(repoRoot, dummyFilesOverlay);
+    if (!filesVal.ok) {
+      return { ...filesVal, tx_id: txId, elapsed_ms: Math.round((performance.now() - t0) * 10) / 10 };
+    }
+
+    const dummyShardsOverlay = {};
+    for (const rawTarget of Object.keys(rawShardsObj)) {
+      dummyShardsOverlay[rawTarget] = '';
+    }
+    const shardsVal = normalizeAndValidateOverlay(repoRoot, dummyShardsOverlay);
+    if (!shardsVal.ok) {
+      return { ...shardsVal, tx_id: txId, elapsed_ms: Math.round((performance.now() - t0) * 10) / 10 };
+    }
+
+    const normShardSets = new Map();
+    for (const [rawTarget, rawKeys] of Object.entries(rawShardsObj)) {
+      const targetVal = normalizeAndValidateOverlay(repoRoot, { [rawTarget]: '' });
+      const normRel = Object.keys(targetVal.normalized)[0];
+      if (!normRel) continue;
+      const parsedKeys = Array.isArray(rawKeys)
+        ? rawKeys.map((x) => String(x ?? '').trim()).filter(Boolean)
+        : typeof rawKeys === 'string'
+          ? rawKeys
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      if (parsedKeys.length === 0) continue;
+      if (!normShardSets.has(normRel)) normShardSets.set(normRel, new Set());
+      const dst = normShardSets.get(normRel);
+      for (const k of parsedKeys) dst.add(k);
+    }
+
+    const normShards = {};
+    for (const rel of Array.from(normShardSets.keys()).sort()) {
+      const arr = Array.from(normShardSets.get(rel)).sort();
+      if (arr.length > 0) normShards[rel] = arr;
+    }
+
+    const normFiles = Object.keys(filesVal.normalized)
+      .filter((rel) => !Object.prototype.hasOwnProperty.call(normShards, rel))
+      .sort();
+
+    const txs = getRepoTxs(repoRoot);
+    let entry = txs.get(txId);
+    const mismatch = checkOwnerLease(repoRoot, txId, entry, { owner, allowSharedTx, t0 });
+    if (mismatch) return mismatch;
+
+    const now = Date.now();
+    const conflicts = [];
+    for (const [otherId, otherEntry] of txs.entries()) {
+      if (otherId === txId || !isTxLeaseActive(otherEntry, now)) continue;
+      const age_s = Math.max(0, Math.round((now - Number(otherEntry.updatedAtMs || now)) / 1000));
+      const otherWholeFiles = new Set(otherEntry.claimedFiles || []);
+      for (const [oRel] of otherEntry.files.entries()) {
+        if (!(otherEntry.shards instanceof Map && otherEntry.shards.has(oRel))) {
+          otherWholeFiles.add(oRel);
+        }
+      }
+      const otherShardMap = new Map();
+      if (otherEntry.claimedShards instanceof Map) {
+        for (const [oRel, kSet] of otherEntry.claimedShards.entries()) {
+          if (!kSet || kSet.size === 0) continue;
+          if (!otherShardMap.has(oRel)) otherShardMap.set(oRel, new Set());
+          for (const k of kSet) otherShardMap.get(oRel).add(k);
+        }
+      }
+      if (otherEntry.shards instanceof Map) {
+        for (const [oRel, b] of otherEntry.shards.entries()) {
+          const bKeys = Object.keys(b?.entries || {}).filter((k) => b.entries[k] !== undefined);
+          if (bKeys.length === 0) continue;
+          if (!otherShardMap.has(oRel)) otherShardMap.set(oRel, new Set());
+          for (const k of bKeys) otherShardMap.get(oRel).add(k);
+        }
+      }
+
+      for (const rel of normFiles) {
+        const otherShardSet = otherShardMap.get(rel);
+        if (otherWholeFiles.has(rel) || (otherShardSet && otherShardSet.size > 0)) {
+          conflicts.push({
+            file: rel,
+            kind: 'whole_file',
+            other_tx_id: otherId,
+            other_owner: otherEntry.owner || null,
+            other_intent: otherEntry.intent || null,
+            conflicting_shard_keys: Array.from(otherShardSet || []).sort(),
+            age_s,
+          });
+        }
+      }
+
+      for (const [rel, reqKeys] of Object.entries(normShards)) {
+        if (otherWholeFiles.has(rel)) {
+          conflicts.push({
+            file: rel,
+            kind: 'whole_file_vs_shard',
+            other_tx_id: otherId,
+            other_owner: otherEntry.owner || null,
+            other_intent: otherEntry.intent || null,
+            conflicting_shard_keys: reqKeys,
+            age_s,
+          });
+        } else if (otherShardMap.has(rel)) {
+          const overlap = reqKeys.filter((k) => otherShardMap.get(rel).has(k));
+          if (overlap.length > 0) {
+            conflicts.push({
+              file: rel,
+              kind: 'shard_key_overlap',
+              other_tx_id: otherId,
+              other_owner: otherEntry.owner || null,
+              other_intent: otherEntry.intent || null,
+              conflicting_shard_keys: overlap,
+              age_s,
+            });
+          }
+        }
+      }
+    }
+
+    if (conflicts.length > 0) {
+      const airTraffic = getAirTrafficSnapshot(repoRoot, { excludeTxId: txId, viewerOwner: owner });
+      const elapsedMs = Math.round((performance.now() - t0) * 10) / 10;
+      recordRepoEvent(repoRoot, 'tx.claim_conflict', {
+        ok: false,
+        error_code: SWARM_ERROR_CODES.CLAIM_CONFLICT,
+        tx_id: txId,
+        owner: owner || null,
+        conflicts: conflicts.length,
+        elapsed_ms: elapsedMs,
+      });
+      const summary = conflicts
+        .slice(0, 5)
+        .map((c) => {
+          const who = c.other_owner ? `${c.other_tx_id} (owner: ${c.other_owner})` : c.other_tx_id;
+          const keysTxt = c.conflicting_shard_keys.length > 0 ? ` [keys: ${c.conflicting_shard_keys.join(', ')}]` : '';
+          return `${c.file}${keysTxt} held by '${who}' (${c.kind})`;
+        })
+        .join('; ');
+      return {
+        ok: false,
+        error_code: SWARM_ERROR_CODES.CLAIM_CONFLICT,
+        stage: 'air_traffic_claim',
+        tx_id: txId,
+        conflicts,
+        active_peers: airTraffic.active_peers,
+        air_traffic: airTraffic,
+        error: `Air-Traffic Control claim conflict on tx '${txId}': ${summary}. Choose disjoint files or disjoint shard keys, or coordinate with the active peer transaction.`,
+        elapsed_ms: elapsedMs,
+      };
+    }
+
+    const wasLeaseActive = entry ? isTxLeaseActive(entry, now) : false;
+    if (!entry) {
+      entry = createEmptyTxEntry(now);
+      txs.set(txId, entry);
+    } else {
+      ensureTxEntryCollections(entry);
+    }
+
+    for (const rel of normFiles) {
+      entry.claimedFiles.add(rel);
+    }
+    for (const [rel, keys] of Object.entries(normShards)) {
+      if (!entry.claimedShards.has(rel)) entry.claimedShards.set(rel, new Set());
+      const dst = entry.claimedShards.get(rel);
+      for (const k of keys) dst.add(k);
+    }
+
+    applyEntryLeaseMetadata(entry, { owner, ownerPid, intent, leaseTtlMs }, wasLeaseActive);
+    entry.version += 1;
+    entry.updatedAtMs = now;
+    persistRepoTxs(repoRoot, txs);
+
+    const claimedShardsOut = serializeClaimedShards(entry.claimedShards);
+    const airTraffic = getAirTrafficSnapshot(repoRoot, {
+      excludeTxId: txId,
+      viewerOwner: owner || entry.owner || null,
+    });
+    const elapsedMs = Math.round((performance.now() - t0) * 10) / 10;
+
+    recordRepoEvent(repoRoot, 'tx.claim', {
+      ok: true,
+      tx_id: txId,
+      version: entry.version,
+      owner: entry.owner,
+      claimed_files: entry.claimedFiles.size,
+      claimed_shard_files: Object.keys(claimedShardsOut).length,
+      active_peers: airTraffic.active_peer_count,
+      elapsed_ms: elapsedMs,
+    });
+
+    return {
+      ok: true,
+      tx_id: txId,
+      version: entry.version,
+      state: entry.state,
+      owner: entry.owner,
+      intent: entry.intent,
+      claimed_files: Array.from(entry.claimedFiles).sort(),
+      claimed_shards: claimedShardsOut,
+      active_peers: airTraffic.active_peers,
+      air_traffic: airTraffic,
+      elapsed_ms: elapsedMs,
+    };
+  }
+
+  function txPut(
+    repoArg,
+    txId,
+    overlayObj,
+    check = true,
+    { expectedVersion = null, owner = null, ownerPid = null, intent = null, allowSharedTx = false, leaseTtlMs = null } = {}
+  ) {
     const t0 = performance.now();
     const rawRepo = path.resolve(repoArg);
     const repoRoot = fs.existsSync(rawRepo) ? fs.realpathSync(rawRepo) : rawRepo;
@@ -1367,6 +1984,9 @@ declare const jest: Record<string, any>;
 
     const txs = getRepoTxs(repoRoot);
     let entry = txs.get(txId);
+    const mismatch = checkOwnerLease(repoRoot, txId, entry, { owner, allowSharedTx, t0 });
+    if (mismatch) return mismatch;
+
     const curVer = entry ? entry.version : 0;
 
     if (expectedVersion !== null && expectedVersion !== undefined && curVer !== Number(expectedVersion)) {
@@ -1389,21 +2009,17 @@ declare const jest: Record<string, any>;
       };
     }
 
+    const now = Date.now();
+    const wasLeaseActive = entry ? isTxLeaseActive(entry, now) : false;
     if (!entry) {
-      entry = {
-        version: 0,
-        state: 'OPEN',
-        createdAtMs: Date.now(),
-        updatedAtMs: Date.now(),
-        files: new Map(),
-        shards: new Map(),
-      };
+      entry = createEmptyTxEntry(now);
       txs.set(txId, entry);
-    } else if (!(entry.shards instanceof Map)) {
-      entry.shards = new Map();
+    } else {
+      ensureTxEntryCollections(entry);
     }
+    applyEntryLeaseMetadata(entry, { owner, ownerPid, intent, leaseTtlMs }, wasLeaseActive);
     entry.version += 1;
-    entry.updatedAtMs = Date.now();
+    entry.updatedAtMs = now;
 
     for (const [rel, normContent] of Object.entries(val.normalized)) {
       const abs = path.resolve(repoRoot, rel);
@@ -1411,6 +2027,7 @@ declare const jest: Record<string, any>;
       const prevMeta = entry.files.get(rel);
       const baseHash = prevMeta ? prevMeta.baseHash : diskExists ? fnv1aHex(fs.readFileSync(abs, 'utf8')) : null;
       entry.shards.delete(rel);
+      entry.claimedShards.delete(rel);
 
       if (normContent === null) {
         // Tombstone deletion: if file exists on disk, retain explicit tombstone so RAM host masks it as deleted!
@@ -1441,24 +2058,29 @@ declare const jest: Record<string, any>;
     persistRepoTxs(repoRoot, txs);
 
     const ok = checkRes.ok && crossTxConflicts.length === 0;
+    const errorCode = ok ? null : !checkRes.ok ? checkRes.error_code : SWARM_ERROR_CODES.CLAIM_CONFLICT;
     const elapsedMs = Math.round((performance.now() - t0) * 10) / 10;
     recordRepoEvent(repoRoot, 'tx.put', {
       ok,
       tx_id: txId,
       version: entry.version,
       state: entry.state,
+      owner: entry.owner,
       files: entry.files.size,
       cross_tx_conflicts: crossTxConflicts.length,
       stale_disk_conflicts: staleDiskConflicts.length,
       elapsed_ms: elapsedMs,
-      error_code: ok ? null : checkRes.error_code || 'SWARM_E_CROSS_TX_CONFLICT',
+      error_code: errorCode,
     });
 
     return {
       ok,
+      error_code: errorCode,
       tx_id: txId,
       version: entry.version,
       state: entry.state,
+      owner: entry.owner,
+      intent: entry.intent,
       tx_file_count: entry.files.size,
       tx_files: Array.from(entry.files.keys()).sort(),
       typecheck_ok: checkRes.ok,
@@ -1473,7 +2095,19 @@ declare const jest: Record<string, any>;
   function txShard(
     repoArg,
     txId,
-    { target, shardKey, value, options = {}, check = true, expectedVersion = null } = {}
+    {
+      target,
+      shardKey,
+      value,
+      options = {},
+      check = true,
+      expectedVersion = null,
+      owner = null,
+      ownerPid = null,
+      intent = null,
+      allowSharedTx = false,
+      leaseTtlMs = null,
+    } = {}
   ) {
     const t0 = performance.now();
     const rawRepo = path.resolve(repoArg);
@@ -1499,6 +2133,9 @@ declare const jest: Record<string, any>;
 
     const txs = getRepoTxs(repoRoot);
     let entry = txs.get(txId);
+    const mismatch = checkOwnerLease(repoRoot, txId, entry, { owner, allowSharedTx, t0 });
+    if (mismatch) return mismatch;
+
     const curVer = entry ? entry.version : 0;
 
     if (expectedVersion !== null && expectedVersion !== undefined && curVer !== Number(expectedVersion)) {
@@ -1520,6 +2157,8 @@ declare const jest: Record<string, any>;
         elapsed_ms: Math.round((performance.now() - t0) * 10) / 10,
       };
     }
+
+    const rebasedShards = entry ? tryRebaseShardedEntry(repoRoot, txs, entry) : [];
 
     const abs = path.resolve(repoRoot, rel);
     const diskExists = fs.existsSync(abs) && fs.statSync(abs).isFile();
@@ -1562,18 +2201,19 @@ declare const jest: Record<string, any>;
       };
     }
 
+    const now = Date.now();
+    const wasLeaseActive = entry ? isTxLeaseActive(entry, now) : false;
     if (!entry) {
-      entry = {
-        version: 0,
-        state: 'OPEN',
-        createdAtMs: Date.now(),
-        updatedAtMs: Date.now(),
-        files: new Map(),
-        shards: new Map(),
-      };
+      entry = createEmptyTxEntry(now);
       txs.set(txId, entry);
-    } else if (!(entry.shards instanceof Map)) {
-      entry.shards = new Map();
+    } else {
+      ensureTxEntryCollections(entry);
+    }
+    applyEntryLeaseMetadata(entry, { owner, ownerPid, intent, leaseTtlMs }, wasLeaseActive);
+
+    entry.claimedFiles.delete(rel);
+    if (entry.claimedShards.has(rel)) {
+      entry.claimedShards.get(rel).add(String(shardKey));
     }
 
     const shardBucket = {
@@ -1584,7 +2224,7 @@ declare const jest: Record<string, any>;
     entry.shards.set(rel, shardBucket);
     entry.files.set(rel, { content: assembled, deleted: false, baseHash, sharded: true });
     entry.version += 1;
-    entry.updatedAtMs = Date.now();
+    entry.updatedAtMs = now;
 
     const crossTxConflicts = computeCrossTxConflicts(txs, txId, entry);
     const staleDiskConflicts = computeStaleDiskConflicts(repoRoot, entry);
@@ -1604,31 +2244,38 @@ declare const jest: Record<string, any>;
 
     const shardCount = Object.keys(shardBucket.entries).filter((k) => shardBucket.entries[k] !== null).length;
     const ok = checkRes.ok && crossTxConflicts.length === 0;
+    const errorCode = ok ? null : !checkRes.ok ? checkRes.error_code : SWARM_ERROR_CODES.CLAIM_CONFLICT;
     const elapsedMs = Math.round((performance.now() - t0) * 10) / 10;
     recordRepoEvent(repoRoot, 'tx.shard', {
       ok,
       tx_id: txId,
       version: entry.version,
       state: entry.state,
+      owner: entry.owner,
       target: rel,
       shard_key: String(shardKey),
       shard_count: shardCount,
       files: entry.files.size,
       cross_tx_conflicts: crossTxConflicts.length,
       stale_disk_conflicts: staleDiskConflicts.length,
+      rebased_shards: rebasedShards.length,
       elapsed_ms: elapsedMs,
-      error_code: ok ? null : checkRes.error_code || 'SWARM_E_CROSS_TX_CONFLICT',
+      error_code: errorCode,
     });
 
     return {
       ok,
+      error_code: errorCode,
       tx_id: txId,
       version: entry.version,
       state: entry.state,
+      owner: entry.owner,
+      intent: entry.intent,
       target: rel,
       shard_key: String(shardKey),
       shard_count: shardCount,
       assembled_content: assembled,
+      rebased_shards: rebasedShards,
       tx_file_count: entry.files.size,
       tx_files: Array.from(entry.files.keys()).sort(),
       typecheck_ok: checkRes.ok,
@@ -1643,7 +2290,9 @@ declare const jest: Record<string, any>;
   function txGet(repoArg, txId) {
     const rawRepo = path.resolve(repoArg);
     const repoRoot = fs.existsSync(rawRepo) ? fs.realpathSync(rawRepo) : rawRepo;
-    const entry = getRepoTxs(repoRoot).get(txId);
+    const txs = getRepoTxs(repoRoot);
+    const entry = txs.get(txId);
+    const rebasedShards = entry ? tryRebaseShardedEntry(repoRoot, txs, entry) : [];
     const overlay = {};
     const shards = {};
     if (entry) {
@@ -1668,41 +2317,110 @@ declare const jest: Record<string, any>;
       exists: Boolean(entry),
       version: entry ? entry.version : 0,
       state: entry ? entry.state : null,
+      owner: entry ? entry.owner || null : null,
+      owner_pid: entry ? entry.ownerPid || null : null,
+      intent: entry ? entry.intent || null : null,
+      lease_active: entry ? isTxLeaseActive(entry) : false,
+      claimed_files: entry ? Array.from(entry.claimedFiles || []).sort() : [],
+      claimed_shards: entry ? serializeClaimedShards(entry.claimedShards) : {},
+      rebased_shards: rebasedShards,
       overlay,
       shards,
       stale_disk_conflicts: computeStaleDiskConflicts(repoRoot, entry),
     };
   }
 
-  function txList(repoArg) {
+  function txList(repoArg, { viewerOwner = null } = {}) {
     const rawRepo = path.resolve(repoArg);
     const repoRoot = fs.existsSync(rawRepo) ? fs.realpathSync(rawRepo) : rawRepo;
+    const now = Date.now();
     const out = [];
     for (const [id, entry] of getRepoTxs(repoRoot).entries()) {
-      out.push({
-        tx_id: id,
-        version: entry.version,
-        state: entry.state,
-        updated_at_ms: entry.updatedAtMs,
-        files: Array.from(entry.files.keys()).sort(),
-        sharded_files: entry.shards instanceof Map ? Array.from(entry.shards.keys()).sort() : [],
-      });
+      out.push(summarizeTxEntry(id, entry, now));
     }
-    return { ok: true, transactions: out };
+    return {
+      ok: true,
+      transactions: out,
+      air_traffic: getAirTrafficSnapshot(repoRoot, { viewerOwner }),
+    };
   }
 
-  function txClear(repoArg, txId = null) {
+  function txClear(repoArg, txId = null, { owner = null, forceAll = false, respectActiveOwners = false } = {}) {
+    const t0 = performance.now();
     const rawRepo = path.resolve(repoArg);
     const repoRoot = fs.existsSync(rawRepo) ? fs.realpathSync(rawRepo) : rawRepo;
     const txs = getRepoTxs(repoRoot);
     if (txId) {
-      txs.delete(txId);
-    } else {
-      txs.clear();
+      const existing = txs.get(txId);
+      if (!forceAll) {
+        const mismatch = checkOwnerLease(repoRoot, txId, existing, { owner, allowSharedTx: false, t0 });
+        if (mismatch) return mismatch;
+      }
+      const existed = txs.delete(txId);
+      persistRepoTxs(repoRoot, txs);
+      const preserved = Array.from(txs.keys()).sort();
+      recordRepoEvent(repoRoot, 'tx.clear', {
+        ok: true,
+        cleared: txId,
+        cleared_count: existed ? 1 : 0,
+        preserved_peers: preserved.length,
+        remaining: txs.size,
+      });
+      return {
+        ok: true,
+        cleared: txId,
+        cleared_tx_ids: existed ? [txId] : [],
+        preserved_peer_tx_ids: preserved,
+        remaining: txs.size,
+      };
     }
+
+    const clearedIds = [];
+    const preservedIds = [];
+    let clearedLabel = 'all';
+    const now = Date.now();
+
+    if (forceAll || (!owner && !respectActiveOwners)) {
+      for (const k of txs.keys()) clearedIds.push(k);
+      txs.clear();
+      clearedLabel = 'all';
+    } else if (owner) {
+      for (const [id, entry] of Array.from(txs.entries())) {
+        if (entry.owner === owner || !isTxLeaseActive(entry, now)) {
+          txs.delete(id);
+          clearedIds.push(id);
+        } else {
+          preservedIds.push(id);
+        }
+      }
+      clearedLabel = 'owner';
+    } else {
+      for (const [id, entry] of Array.from(txs.entries())) {
+        if (!entry.owner || !isTxLeaseActive(entry, now)) {
+          txs.delete(id);
+          clearedIds.push(id);
+        } else {
+          preservedIds.push(id);
+        }
+      }
+      clearedLabel = 'unowned';
+    }
+
     persistRepoTxs(repoRoot, txs);
-    recordRepoEvent(repoRoot, 'tx.clear', { ok: true, cleared: txId || 'all', remaining: txs.size });
-    return { ok: true, cleared: txId || 'all', remaining: txs.size };
+    recordRepoEvent(repoRoot, 'tx.clear', {
+      ok: true,
+      cleared: clearedLabel,
+      cleared_count: clearedIds.length,
+      preserved_peers: preservedIds.length,
+      remaining: txs.size,
+    });
+    return {
+      ok: true,
+      cleared: clearedLabel,
+      cleared_tx_ids: clearedIds.sort(),
+      preserved_peer_tx_ids: preservedIds.sort(),
+      remaining: txs.size,
+    };
   }
 
   function txCompose(repoArg, txIds = null) {
@@ -1716,6 +2434,7 @@ declare const jest: Record<string, any>;
     for (const id of ids) {
       const entry = txs.get(id);
       if (!entry) continue;
+      tryRebaseShardedEntry(repoRoot, txs, entry);
       for (const [rel, meta] of entry.files.entries()) {
         if (!byFile.has(rel)) byFile.set(rel, []);
         byFile.get(rel).push({
@@ -1806,7 +2525,7 @@ declare const jest: Record<string, any>;
     };
   }
 
-  return { indexRepo, checkOverlay, txPut, txShard, txGet, txList, txClear, txCompose };
+  return { indexRepo, checkOverlay, txClaim, txPut, txShard, txGet, txList, txClear, txCompose };
 }
 
 function isDaemonPidAlive(sockPath) {
@@ -1867,22 +2586,50 @@ export async function startDaemonServer(realTsLib, sockPath) {
           if (req.op === 'ping') resp = { ok: true, pong: true, pid: process.pid };
           else if (req.op === 'index') resp = engine.indexRepo(req.repo);
           else if (req.op === 'check_overlay') resp = engine.checkOverlay(req.repo, req.overlay || {});
+          else if (req.op === 'tx_claim')
+            resp = engine.txClaim(req.repo, req.tx_id, {
+              files: req.files || [],
+              shards: req.shards || {},
+              owner: req.owner ?? null,
+              ownerPid: req.owner_pid ?? req.ownerPid ?? null,
+              intent: req.intent ?? null,
+              allowSharedTx: Boolean(req.allow_shared_tx ?? req.allowSharedTx ?? false),
+              leaseTtlMs: req.lease_ttl_ms ?? req.leaseTtlMs ?? null,
+            });
           else if (req.op === 'tx_put')
             resp = engine.txPut(req.repo, req.tx_id, req.overlay || {}, req.check !== false, {
-              expectedVersion: req.expected_version ?? null,
+              expectedVersion: req.expected_version ?? req.expectedVersion ?? null,
+              owner: req.owner ?? null,
+              ownerPid: req.owner_pid ?? req.ownerPid ?? null,
+              intent: req.intent ?? null,
+              allowSharedTx: Boolean(req.allow_shared_tx ?? req.allowSharedTx ?? false),
+              leaseTtlMs: req.lease_ttl_ms ?? req.leaseTtlMs ?? null,
             });
           else if (req.op === 'tx_shard')
             resp = engine.txShard(req.repo, req.tx_id, {
               target: req.target,
-              shardKey: req.shard_key,
+              shardKey: req.shard_key ?? req.shardKey,
               value: req.value,
               options: req.options || {},
               check: req.check !== false,
-              expectedVersion: req.expected_version ?? null,
+              expectedVersion: req.expected_version ?? req.expectedVersion ?? null,
+              owner: req.owner ?? null,
+              ownerPid: req.owner_pid ?? req.ownerPid ?? null,
+              intent: req.intent ?? null,
+              allowSharedTx: Boolean(req.allow_shared_tx ?? req.allowSharedTx ?? false),
+              leaseTtlMs: req.lease_ttl_ms ?? req.leaseTtlMs ?? null,
             });
           else if (req.op === 'tx_get') resp = engine.txGet(req.repo, req.tx_id);
-          else if (req.op === 'tx_list') resp = engine.txList(req.repo);
-          else if (req.op === 'tx_clear') resp = engine.txClear(req.repo, req.tx_id || null);
+          else if (req.op === 'tx_list')
+            resp = engine.txList(req.repo, {
+              viewerOwner: req.viewer_owner ?? req.viewerOwner ?? req.owner ?? null,
+            });
+          else if (req.op === 'tx_clear')
+            resp = engine.txClear(req.repo, req.tx_id || null, {
+              owner: req.owner ?? null,
+              forceAll: Boolean(req.force_all ?? req.forceAll ?? false),
+              respectActiveOwners: Boolean(req.respect_active_owners ?? req.respectActiveOwners ?? false),
+            });
           else if (req.op === 'tx_compose') resp = engine.txCompose(req.repo, req.tx_ids || null);
           else resp = { ok: false, error: `unknown op: ${req.op}` };
         } catch (err) {

@@ -1,5 +1,5 @@
 // Distributed contract boundaries, path/symlink sandboxing, payload ceilings, typed error taxonomy,
-// deletion tombstones, and atomic `O_CREAT | O_EXCL` PID lockfiles for `swarm-repo` v1.6.
+// deletion tombstones, and atomic `O_CREAT | O_EXCL` PID lockfiles for `swarm-repo` v1.7.1.
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -13,6 +13,8 @@ export const SWARM_ERROR_CODES = Object.freeze({
   STALE_BASE: 'SWARM_E_STALE_BASE',
   TX_NOT_FOUND: 'SWARM_E_TX_NOT_FOUND',
   TX_CAS_MISMATCH: 'SWARM_E_TX_CAS_MISMATCH',
+  TX_OWNER_MISMATCH: 'SWARM_E_TX_OWNER_MISMATCH',
+  CLAIM_CONFLICT: 'SWARM_E_CLAIM_CONFLICT',
   LOCK_TIMEOUT: 'SWARM_E_LOCK_TIMEOUT',
   TYPECHECK_FAILED: 'SWARM_E_TYPECHECK_FAILED',
   TESTS_FAILED: 'SWARM_E_TESTS_FAILED',

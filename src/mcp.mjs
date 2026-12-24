@@ -1,9 +1,58 @@
-// Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 `stdio` server for `swarm-repo` v1.7.0.
+// Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 `stdio` server for `swarm-repo` v1.7.1.
 // Supports both newline-delimited JSON-RPC 2.0 (MCP 2024-11-05 / 2025-03-26 standard stdio) and Content-Length framing.
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { RepoEngine, normalizeProjectList, parseDurationMs } from './engine.mjs';
 
 const PROTOCOL_VERSION = '2024-11-05';
+
+function sanitizeClientSlug(raw) {
+  return (
+    String(raw || 'mcp')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 24) || 'mcp'
+  );
+}
+
+export function createMcpSessionContext({ clientName = null, pid = process.pid, suffix = null } = {}) {
+  const safePid = Number.isInteger(pid) && pid > 0 ? pid : process.pid;
+  const idSuffix = suffix ? String(suffix) : crypto.randomBytes(2).toString('hex');
+  const initialSlug = sanitizeClientSlug(clientName || 'mcp');
+  return {
+    pid: safePid,
+    suffix: idSuffix,
+    explicitClientName: Boolean(clientName),
+    clientName: initialSlug,
+    sessionOwnerId: `${initialSlug}-${safePid}-${idSuffix}`,
+    defaultTxId: `${initialSlug}-${idSuffix}`,
+    setClientInfo(info) {
+      if (!this.explicitClientName && info && typeof info.name === 'string' && info.name.trim()) {
+        const slug = sanitizeClientSlug(info.name);
+        this.clientName = slug;
+        this.sessionOwnerId = `${slug}-${this.pid}-${this.suffix}`;
+        this.defaultTxId = `${slug}-${this.suffix}`;
+      }
+    },
+  };
+}
+
+const FALLBACK_SESSION_CTX = createMcpSessionContext();
+
+function resolveTxId(rawTxId, sessionCtx, { defaultToAuto = false } = {}) {
+  if (rawTxId === 'auto' || (typeof rawTxId === 'string' && rawTxId.trim() === 'auto')) {
+    return sessionCtx.defaultTxId;
+  }
+  if (typeof rawTxId === 'string' && rawTxId.trim().length > 0) {
+    return rawTxId.trim();
+  }
+  if (defaultToAuto) {
+    return sessionCtx.defaultTxId;
+  }
+  return null;
+}
 
 export const MCP_TOOLS = [
   {
@@ -26,6 +75,45 @@ export const MCP_TOOLS = [
     },
   },
   {
+    name: 'swarm_claim',
+    description:
+      'Registers an Air-Traffic Control flight plan in shared memory (<5 ms, 0 disk writes) for the files or sub-file shard keys this agent window plans to edit, blocking overlapping claims from concurrent IDE or CLI agent windows before tokens are spent generating colliding code.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string' },
+        tx_id: {
+          type: 'string',
+          description:
+            "Transaction ID for this window's wave (defaults to 'auto', binding to this MCP connection's unique session cart).",
+        },
+        intent: {
+          type: 'string',
+          description:
+            'Short plain-English summary of what this window is building so sibling agents understand the active flight plan.',
+        },
+        files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Relative file paths this window plans to create, modify, or delete as whole files.',
+        },
+        shards: {
+          type: 'object',
+          description:
+            "Optional map of shared relative file path -> array of shard keys (e.g. {'src/shared/area-urls.mjs': ['GA', 'SC']}) for concurrent sub-file sharding.",
+        },
+        owner: {
+          type: 'string',
+          description: 'Optional explicit owner callsign (defaults to this MCP process unique sessionOwnerId).',
+        },
+        allow_shared_tx: {
+          type: 'boolean',
+          description: 'Set true only when multiple subagents intentionally share one parent tx_id (default false).',
+        },
+      },
+    },
+  },
+  {
     name: 'swarm_target_slice',
     description:
       'Builds a minimal 1-hop .d.ts/.pyi and locked-stub slice for one nanobot target (~4 KB instead of 80+ KB on large repositories), cutting per-worker prompt tokens by up to 95% while keeping neighbor signatures exact.',
@@ -38,7 +126,10 @@ export const MCP_TOOLS = [
           items: { type: 'string' },
           description: 'Relative source or test file path(s) assigned to this nanobot.',
         },
-        tx_id: { type: 'string', description: 'Optional RAM transaction ID holding Wave 1 locked stubs.' },
+        tx_id: {
+          type: 'string',
+          description: "Optional RAM transaction ID holding Wave 1 locked stubs (pass 'auto' for this MCP window's session cart).",
+        },
         stub_overlay: { type: 'object', description: 'Optional map of relative path -> locked contract stub source.' },
         include_importers: {
           type: 'boolean',
@@ -62,11 +153,24 @@ export const MCP_TOOLS = [
         },
         tx_id: {
           type: 'string',
-          description: 'Optional shared or per-agent RAM transaction ID to accumulate verified files across parallel nanobots.',
+          description:
+            "Optional shared or per-agent RAM transaction ID to accumulate verified files across parallel nanobots (pass 'auto' to bind to this MCP window's unique session cart).",
         },
         expected_version: {
           type: 'integer',
           description: 'Optional compare-and-swap (CAS) version guard; fails with SWARM_E_TX_CAS_MISMATCH if tx version moved.',
+        },
+        intent: {
+          type: 'string',
+          description: 'Optional short summary of what this window is building so concurrent agent windows see active work.',
+        },
+        owner: {
+          type: 'string',
+          description: 'Optional explicit owner callsign (defaults to this MCP connection sessionOwnerId).',
+        },
+        allow_shared_tx: {
+          type: 'boolean',
+          description: 'Set true only when multiple subagents intentionally share one parent tx_id (default false).',
         },
       },
       required: ['overlay'],
@@ -82,7 +186,8 @@ export const MCP_TOOLS = [
         repo: { type: 'string' },
         tx_id: {
           type: 'string',
-          description: 'Shared RAM transaction ID accumulating keyed shards across parallel workers.',
+          description:
+            "Shared or per-window RAM transaction ID accumulating keyed shards across parallel workers (defaults to 'auto', binding to this MCP window's unique session cart).",
         },
         target: {
           type: 'string',
@@ -120,8 +225,20 @@ export const MCP_TOOLS = [
           type: 'integer',
           description: 'Optional CAS version guard on tx_id.',
         },
+        intent: {
+          type: 'string',
+          description: 'Optional short summary of what this shard wave is building.',
+        },
+        owner: {
+          type: 'string',
+          description: 'Optional explicit owner callsign (defaults to this MCP connection sessionOwnerId).',
+        },
+        allow_shared_tx: {
+          type: 'boolean',
+          description: 'Set true when parallel subagent windows intentionally share one tx_id across connections (default false).',
+        },
       },
-      required: ['tx_id', 'target', 'shard_key', 'value'],
+      required: ['target', 'shard_key', 'value'],
     },
   },
   {
@@ -133,7 +250,10 @@ export const MCP_TOOLS = [
       properties: {
         repo: { type: 'string' },
         overlay: { type: 'object' },
-        tx_id: { type: 'string' },
+        tx_id: {
+          type: 'string',
+          description: "Optional RAM transaction ID (pass 'auto' for this MCP window's session cart).",
+        },
       },
     },
   },
@@ -151,7 +271,8 @@ export const MCP_TOOLS = [
         },
         tx_id: {
           type: 'string',
-          description: 'Optional RAM transaction ID to verify and promote (cleared automatically after a passing apply).',
+          description:
+            "Optional RAM transaction ID to verify and promote (pass 'auto' for this MCP window's session cart; cleared automatically after a passing apply).",
         },
         apply: {
           type: 'boolean',
@@ -187,18 +308,39 @@ export const MCP_TOOLS = [
           type: 'integer',
           description: 'Optional CAS version check on tx_id before promotion.',
         },
+        owner: {
+          type: 'string',
+          description: 'Optional explicit owner callsign verifying ownership of tx_id before promotion (defaults to sessionOwnerId).',
+        },
+        allow_shared_tx: {
+          type: 'boolean',
+          description: 'Set true when promoting a shared parent tx_id populated across multiple subagent connections (default false).',
+        },
       },
     },
   },
   {
     name: 'swarm_tx_clear',
     description:
-      'Clears one or all in-memory tx_id overlay sessions when starting a fresh task so stale candidate files cannot leak into the next wave.',
+      "Clears one transaction or this agent window's in-memory tx_id sessions and expired leases when starting a fresh task, keeping sibling agent windows' active transactions intact unless all is true.",
     inputSchema: {
       type: 'object',
       properties: {
         repo: { type: 'string' },
-        tx_id: { type: 'string', description: 'Specific tx_id to clear; omit to clear all active RAM transactions for the repo.' },
+        tx_id: {
+          type: 'string',
+          description:
+            "Specific tx_id to clear (or 'auto' for this window's session cart); omit to clear this window's transactions and expired leases.",
+        },
+        all: {
+          type: 'boolean',
+          description:
+            "Set true to force-clear transactions across all active agent windows (default false clears only this window's transactions and expired leases).",
+        },
+        owner: {
+          type: 'string',
+          description: 'Optional explicit owner callsign whose transactions should be cleared (defaults to sessionOwnerId).',
+        },
       },
     },
   },
@@ -261,7 +403,7 @@ export const MCP_TOOLS = [
   {
     name: 'swarm_status',
     description:
-      'Returns live observability state for the repository: active durable tx_id overlays (with CAS versions), recent WAL commit receipts, and recent JSONL flight-recorder events.',
+      'Returns live observability state for the repository: active durable tx_id overlays and flight-plan claims (with CAS versions and owners), recent WAL commit receipts, recent JSONL flight-recorder events, and this MCP window session identity.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -272,20 +414,22 @@ export const MCP_TOOLS = [
   },
 ];
 
-export async function handleMcpRequest(defaultRepoRoot, msg) {
+export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBACK_SESSION_CTX) {
   if (!msg || typeof msg !== 'object') return null;
+  const ctx = sessionCtx || FALLBACK_SESSION_CTX;
   const { id, method, params } = msg;
   const isNotification = id === undefined || id === null;
 
   try {
     if (method === 'initialize') {
+      ctx.setClientInfo(params?.clientInfo);
       return {
         jsonrpc: '2.0',
         id,
         result: {
           protocolVersion: params?.protocolVersion || PROTOCOL_VERSION,
           capabilities: { tools: {} },
-          serverInfo: { name: 'swarm-repo', version: '1.7.0' },
+          serverInfo: { name: 'swarm-repo', version: '1.7.1' },
         },
       };
     }
@@ -306,26 +450,48 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
 
       let out;
       if (tname === 'swarm_ticket_slice') {
-        out = await eng.sliceForTicket(String(args.ticket || ''));
+        out = await eng.sliceForTicket(String(args.ticket || ''), null, {
+          viewerOwner: ctx.sessionOwnerId,
+        });
+      } else if (tname === 'swarm_claim') {
+        const txId = resolveTxId(args.tx_id, ctx, { defaultToAuto: true });
+        const owner = args.owner ? String(args.owner) : ctx.sessionOwnerId;
+        out = await eng.txClaim(txId, {
+          files: Array.isArray(args.files) ? args.files : [],
+          shards: args.shards && typeof args.shards === 'object' && !Array.isArray(args.shards) ? args.shards : {},
+          owner,
+          ownerPid: ctx.pid,
+          intent: args.intent ? String(args.intent) : null,
+          allowSharedTx: Boolean(args.allow_shared_tx),
+        });
       } else if (tname === 'swarm_target_slice') {
+        const txId = resolveTxId(args.tx_id, ctx, { defaultToAuto: false });
         let stubs = args.stub_overlay || {};
-        if (args.tx_id) {
-          const tx = await eng.txGet(String(args.tx_id));
+        if (txId) {
+          const tx = await eng.txGet(txId);
           stubs = { ...(tx.overlay || {}), ...stubs };
         }
         out = await eng.sliceForTargets(args.targets || [], stubs, null, {
           includeImporters: args.include_importers !== false,
+          viewerOwner: ctx.sessionOwnerId,
+          excludeTxId: txId,
         });
       } else if (tname === 'swarm_overlay_check') {
-        if (args.tx_id) {
-          out = await eng.txPut(String(args.tx_id), args.overlay || {}, true, {
+        const txId = resolveTxId(args.tx_id, ctx, { defaultToAuto: false });
+        if (txId) {
+          out = await eng.txPut(txId, args.overlay || {}, true, {
             expectedVersion: args.expected_version ?? null,
+            owner: args.owner ? String(args.owner) : ctx.sessionOwnerId,
+            ownerPid: ctx.pid,
+            intent: args.intent ? String(args.intent) : null,
+            allowSharedTx: Boolean(args.allow_shared_tx),
           });
         } else {
           out = await eng.checkOverlay(args.overlay || {});
         }
       } else if (tname === 'swarm_tx_shard') {
-        out = await eng.txShard(String(args.tx_id), {
+        const txId = resolveTxId(args.tx_id, ctx, { defaultToAuto: true });
+        out = await eng.txShard(txId, {
           target: String(args.target),
           shardKey: String(args.shard_key),
           value: args.value,
@@ -337,16 +503,21 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
           },
           check: args.check !== false,
           expectedVersion: args.expected_version ?? null,
+          owner: args.owner ? String(args.owner) : ctx.sessionOwnerId,
+          ownerPid: ctx.pid,
+          intent: args.intent ? String(args.intent) : null,
+          allowSharedTx: Boolean(args.allow_shared_tx),
         });
       } else if (tname === 'swarm_impact') {
+        const txId = resolveTxId(args.tx_id, ctx, { defaultToAuto: false });
         let ov = args.overlay || {};
-        if (args.tx_id) {
-          const tx = await eng.txGet(String(args.tx_id));
+        if (txId) {
+          const tx = await eng.txGet(txId);
           ov = { ...(tx.overlay || {}), ...ov };
         }
         out = await eng.affectedTests(ov);
       } else if (tname === 'swarm_verify_and_apply') {
-        const txId = args.tx_id ? String(args.tx_id) : null;
+        const txId = resolveTxId(args.tx_id, ctx, { defaultToAuto: false });
         const timeoutMs = parseDurationMs(args.timeout_ms ?? null);
         const projects = normalizeProjectList(args.projects ?? null);
         const verifyUrls = Boolean(args.verify_urls);
@@ -360,6 +531,8 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
             projects,
             allowDirty: Boolean(args.allow_dirty),
             allowStale: Boolean(args.allow_stale),
+            owner: args.owner ? String(args.owner) : ctx.sessionOwnerId,
+            allowSharedTx: Boolean(args.allow_shared_tx),
           });
         } else {
           let ov = args.overlay || {};
@@ -392,16 +565,24 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
           }
         }
       } else if (tname === 'swarm_tx_clear') {
-        out = await eng.txClear(args.tx_id ? String(args.tx_id) : null);
+        const txId = resolveTxId(args.tx_id, ctx, { defaultToAuto: false });
+        out = await eng.txClear(txId, {
+          owner: args.owner ? String(args.owner) : ctx.sessionOwnerId,
+          forceAll: Boolean(args.all),
+        });
       } else if (tname === 'swarm_blast_radius') {
         out = await eng.discoverBlastRadius(args.overlay || {});
       } else if (tname === 'swarm_tx_compose') {
-        out = await eng.txCompose(Array.isArray(args.tx_ids) ? args.tx_ids : null);
+        const txIds = Array.isArray(args.tx_ids)
+          ? args.tx_ids.map((t) => (t === 'auto' ? ctx.defaultTxId : String(t)))
+          : null;
+        out = await eng.txCompose(txIds);
       } else if (tname === 'swarm_doctor') {
         out = await eng.doctor({
           smoke: Boolean(args.smoke),
           timeoutMs: parseDurationMs(args.timeout_ms ?? null),
           projects: normalizeProjectList(args.projects ?? null),
+          viewerOwner: ctx.sessionOwnerId,
         });
       } else if (tname === 'swarm_undo') {
         out = await eng.undo({
@@ -409,7 +590,18 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
           force: Boolean(args.force),
         });
       } else if (tname === 'swarm_status') {
-        out = await eng.status({ eventLimit: args.event_limit ? Number(args.event_limit) : 25 });
+        const statusOut = await eng.status({
+          eventLimit: args.event_limit ? Number(args.event_limit) : 25,
+          viewerOwner: ctx.sessionOwnerId,
+        });
+        out = {
+          ...statusOut,
+          mcp_session: {
+            session_owner_id: ctx.sessionOwnerId,
+            default_tx_id: ctx.defaultTxId,
+            client_name: ctx.clientName,
+          },
+        };
       } else {
         return {
           jsonrpc: '2.0',
@@ -444,6 +636,7 @@ export async function handleMcpRequest(defaultRepoRoot, msg) {
 }
 
 export function startMcpStdioServer(defaultRepoRoot = process.cwd()) {
+  const sessionCtx = createMcpSessionContext();
   let rawBuf = Buffer.alloc(0);
   let useContentLength = false;
 
@@ -461,7 +654,7 @@ export function startMcpStdioServer(defaultRepoRoot = process.cwd()) {
   let processing = Promise.resolve();
   function enqueueMessage(msg) {
     processing = processing.then(async () => {
-      const resp = await handleMcpRequest(defaultRepoRoot, msg);
+      const resp = await handleMcpRequest(defaultRepoRoot, msg, sessionCtx);
       sendResponse(resp);
     });
   }

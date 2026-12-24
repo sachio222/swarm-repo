@@ -1,7 +1,7 @@
 {
   "name": "swarm-repo",
-  "version": "1.7.0",
-  "description": "Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js, and Python nanobot engine: resident AST daemon, 1-hop prompt slicing, sub-file keyed shard map-reduce, RAM overlay & blast-radius checker, crash-atomic WAL, MCP server, and 3-wave runner.",
+  "version": "1.7.1",
+  "description": "Multi-agent Air-Traffic Control Tower for zero-worktree TypeScript, JavaScript/ESM, Vite, Next.js, and Python waves: 1-hop AST slicing, sub-file keyed sharding, RAM blast-radius checking, WAL undo, and MCP server.",
   "license": "MIT",
   "author": "Jake Krajewski",
   "homepage": "https://swarm-repo.com",
