@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// `swarm-repo` v1.7.2 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot CLI & MCP server.
+// `swarm-repo` v1.7.3 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot CLI & MCP server.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,7 +8,7 @@ import { initRepository } from '../src/init.mjs';
 import { startMcpStdioServer } from '../src/mcp.mjs';
 import { runNanobotWaves, runShardedMap } from '../src/runner.mjs';
 
-const HELP_TEXT = `swarm-repo v1.7.2 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot engine
+const HELP_TEXT = `swarm-repo v1.7.3 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot engine
 
 Commands:
   swarm-repo doctor [repo] [--smoke] [--project NAME] [--test-timeout SEC] [--owner NAME] [--json]
@@ -57,10 +57,10 @@ Commands:
   swarm-repo impact <repo> [overlay.json] [--tx ID]
       Selects only test suites transitively importing touched modules for sub-second repair loops.
 
-  swarm-repo verify <repo> [overlay.json] [--tx ID] [--selective] [--verify-urls] [--stage-build] [--no-stage-build] [--include-dist] [--project NAME] [--test-timeout SEC]
+  swarm-repo verify <repo> [overlay.json] [--tx ID|auto] [--owner NAME] [--shared-tx] [--selective] [--verify-urls] [--stage-build] [--no-stage-build] [--include-dist] [--project NAME] [--test-timeout SEC]
       Runs parallel tests (+ optional staged build, dist/ copy-seeding, and HTTP dead-link checks) in a virtual workspace hardlink staging tree.
 
-  swarm-repo apply <repo> [overlay.json] [--tx ID] [--owner NAME] [--shared-tx] [--selective] [--verify-urls] [--stage-build] [--no-stage-build] [--include-dist] [--project NAME] [--test-timeout SEC] [--expected-version N] [--allow-dirty] [--allow-stale]
+  swarm-repo apply <repo> [overlay.json] [--tx ID|auto] [--owner NAME] [--shared-tx] [--selective] [--verify-urls] [--stage-build] [--no-stage-build] [--include-dist] [--project NAME] [--test-timeout SEC] [--expected-version N] [--allow-dirty] [--allow-stale]
       Verifies tests (+ optional staged build, dist/ copy-seeding, and URL liveness) in copy-on-write staging and commits via a crash-atomic WAL.
 
   swarm-repo undo [repo] [journal_id] [--force]
@@ -148,9 +148,9 @@ function resolveCliOwner(flags) {
 }
 
 function resolveCliTxId(rawTx, { fallback = null } = {}) {
-  if (rawTx === 'auto') return `cli-${crypto.randomBytes(2).toString('hex')}`;
-  if (rawTx) return String(rawTx);
-  if (process.env.SWARM_TX) return String(process.env.SWARM_TX);
+  const candidate = rawTx ? String(rawTx).trim() : process.env.SWARM_TX ? String(process.env.SWARM_TX).trim() : '';
+  if (candidate === 'auto') return `cli-${crypto.randomBytes(2).toString('hex')}`;
+  if (candidate) return candidate;
   return fallback;
 }
 
@@ -599,10 +599,44 @@ async function main() {
     if (txId) ov = { ...((await eng.txGet(txId)).overlay || {}), ...ov };
     process.stdout.write(JSON.stringify(await eng.affectedTests(ov), null, 2) + '\n');
   } else if (cmd === 'verify') {
-    let ov = pos[1] ? readOverlayArg(pos[1]) : {};
-    const txId = resolveCliTxId(flags.tx, { fallback: null });
-    if (txId) ov = { ...((await eng.txGet(txId)).overlay || {}), ...ov };
-    const res = await eng.verifyInStaging(ov, {
+    const directOv = pos[1] ? readOverlayArg(pos[1]) : {};
+    const isInvalidDirectOv = !directOv || typeof directOv !== 'object' || Array.isArray(directOv);
+    const hasDirectOverlay = isInvalidDirectOv || Object.keys(directOv).length > 0;
+    const vTxId = resolveCliTxId(flags.tx);
+    let ov = directOv;
+    if (vTxId) {
+      const tx = await eng.txGet(vTxId);
+      if (!tx.exists) {
+        if (!hasDirectOverlay) {
+          const notFoundRes = {
+            ok: false,
+            error_code: 'SWARM_E_TX_NOT_FOUND',
+            stage: 'tx_lookup',
+            tx_id: vTxId,
+            error: `Transaction '${vTxId}' does not exist or was cleared.`,
+          };
+          process.stdout.write(JSON.stringify(notFoundRes, null, 2) + '\n');
+          process.exit(1);
+        }
+        const putRes = await eng.txPut(vTxId, directOv, false, {
+          owner: resolveCliOwner(flags),
+          allowSharedTx: Boolean(flags['shared-tx']),
+        });
+        if (
+          !putRes.ok &&
+          (putRes.error_code === 'SWARM_E_TX_OWNER_MISMATCH' ||
+            putRes.error_code === 'SWARM_E_PATH_SANDBOX' ||
+            putRes.error_code === 'SWARM_E_PAYLOAD_TOO_LARGE')
+        ) {
+          process.stdout.write(JSON.stringify(putRes, null, 2) + '\n');
+          process.exit(1);
+        }
+        ov = directOv;
+      } else {
+        ov = { ...(tx.overlay || {}), ...directOv };
+      }
+    }
+    const verRes = await eng.verifyInStaging(ov, {
       selective: Boolean(flags.selective),
       verifyUrls: Boolean(flags['verify-urls']),
       timeoutMs: cliTimeoutMs,
@@ -610,12 +644,13 @@ async function main() {
       stageBuild: cliStageBuild,
       includeDist: cliIncludeDist,
     });
+    const res = vTxId ? { ...verRes, tx_id: vTxId } : verRes;
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
     process.exit(res.ok ? 0 : 1);
   } else if (cmd === 'apply') {
     const ov = pos[1] ? readOverlayArg(pos[1]) : {};
     const expVer = flags['expected-version'] !== undefined ? Number(flags['expected-version']) : null;
-    const txId = resolveCliTxId(flags.tx, { fallback: null });
+    const txId = flags.tx ? resolveCliTxId(flags.tx) : resolveCliTxId(null, { fallback: null });
     const res = await eng.applyVerified(ov, {
       txId,
       expectedVersion: expVer,

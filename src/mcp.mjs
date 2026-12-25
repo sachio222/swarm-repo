@@ -1,4 +1,4 @@
-// Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 `stdio` server for `swarm-repo` v1.7.2.
+// Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 `stdio` server for `swarm-repo` v1.7.3.
 // Supports both newline-delimited JSON-RPC 2.0 (MCP 2024-11-05 / 2025-03-26 standard stdio) and Content-Length framing.
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -272,7 +272,7 @@ export const MCP_TOOLS = [
         tx_id: {
           type: 'string',
           description:
-            "Optional RAM transaction ID to verify and promote (pass 'auto' for this MCP window's session cart; cleared automatically after a passing apply).",
+            "Optional RAM transaction ID to verify and promote (pass 'auto' for this MCP window's session cart; if overlay is also provided and tx_id has not been opened yet, swarm_verify_and_apply stages overlay into tx_id automatically instead of requiring swarm_claim first; cleared automatically after a passing apply).",
         },
         apply: {
           type: 'boolean',
@@ -449,7 +449,7 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
         result: {
           protocolVersion: params?.protocolVersion || PROTOCOL_VERSION,
           capabilities: { tools: {} },
-          serverInfo: { name: 'swarm-repo', version: '1.7.2' },
+          serverInfo: { name: 'swarm-repo', version: '1.7.3' },
         },
       };
     }
@@ -558,23 +558,52 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
             allowDirty: Boolean(args.allow_dirty),
             allowStale: Boolean(args.allow_stale),
             owner: args.owner ? String(args.owner) : ctx.sessionOwnerId,
+            ownerPid: ctx.pid,
             allowSharedTx: Boolean(args.allow_shared_tx),
           });
         } else {
-          let ov = args.overlay || {};
+          const directOv =
+            args.overlay && typeof args.overlay === 'object' && !Array.isArray(args.overlay) ? args.overlay : {};
+          const hasDirectOverlay = Object.keys(directOv).length > 0;
           if (txId) {
-            const tx = await eng.txGet(txId);
+            let tx = await eng.txGet(txId);
             if (!tx.exists) {
-              out = {
-                ok: false,
-                error_code: 'SWARM_E_TX_NOT_FOUND',
-                stage: 'tx_lookup',
-                tx_id: txId,
-                error: `Transaction '${txId}' does not exist or was cleared.`,
-              };
+              if (!hasDirectOverlay) {
+                out = {
+                  ok: false,
+                  error_code: 'SWARM_E_TX_NOT_FOUND',
+                  stage: 'tx_lookup',
+                  tx_id: txId,
+                  error: `Transaction '${txId}' does not exist or was cleared.`,
+                };
+              } else {
+                const putRes = await eng.txPut(txId, directOv, false, {
+                  owner: args.owner ? String(args.owner) : ctx.sessionOwnerId,
+                  ownerPid: ctx.pid,
+                  allowSharedTx: Boolean(args.allow_shared_tx),
+                });
+                if (
+                  !putRes.ok &&
+                  (putRes.error_code === 'SWARM_E_TX_OWNER_MISMATCH' ||
+                    putRes.error_code === 'SWARM_E_PATH_SANDBOX' ||
+                    putRes.error_code === 'SWARM_E_PAYLOAD_TOO_LARGE')
+                ) {
+                  out = putRes;
+                } else {
+                  const verRes = await eng.verifyInStaging(directOv, {
+                    selective: Boolean(args.selective),
+                    verifyUrls,
+                    timeoutMs,
+                    projects,
+                    stageBuild,
+                    includeDist,
+                  });
+                  out = { ...verRes, tx_id: txId };
+                }
+              }
             } else {
-              ov = { ...(tx.overlay || {}), ...ov };
-              out = await eng.verifyInStaging(ov, {
+              const ov = { ...(tx.overlay || {}), ...directOv };
+              const verRes = await eng.verifyInStaging(ov, {
                 selective: Boolean(args.selective),
                 verifyUrls,
                 timeoutMs,
@@ -582,9 +611,10 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
                 stageBuild,
                 includeDist,
               });
+              out = { ...verRes, tx_id: txId };
             }
           } else {
-            out = await eng.verifyInStaging(ov, {
+            out = await eng.verifyInStaging(args.overlay || {}, {
               selective: Boolean(args.selective),
               verifyUrls,
               timeoutMs,

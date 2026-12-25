@@ -2,6 +2,11 @@
 
 Every published release of `swarm-repo` (and its synchronized mirror `nanite-swarm`), newest first.
 
+## v1.7.3 (2026-12-24)
+
+- **Direct `apply` and `verify` with `overlay` + unopened `tx_id` (plus peer-window Air-Traffic conflict checks):** Calling `swarm_verify_and_apply` (or `apply` / `verify --tx`) with a non-empty `overlay` and a fresh `tx_id` (such as `tx_id: "auto"`) now stages `overlay` into `tx_id` automatically instead of failing with `SWARM_E_TX_NOT_FOUND` when `swarm_claim` was not called first (`SWARM_E_TX_NOT_FOUND` now fires only on empty `{}` overlays). `applyVerified` also checks active peer window claims (`SWARM_E_CLAIM_CONFLICT`) so concurrent editors such as Claude Code and Antigravity cannot overwrite each other's reserved files even on direct `apply` calls.
+- **Leaf test-failure attribution and head-preserving failure excerpts (`failed_tests`, Node TAP `location:`):** Replaces `.slice(-2500)` tail-only output truncation and 35-line TAP `file:` scanning with `extractStructuredTestFailures` (parsing leaf test names, file paths, line numbers, and assertion messages across Node 20-26 TAP `location:`, Vitest, Jest, `pytest`, and `unittest`) and `buildFailureFocusedSnippet` (`8,000` chars, stripping passing `ok N` TAP blocks and middle-truncating large HTML or JSON value dumps so `not ok 1 - <test name>` and its assertion message are never cut off), plus a top-level `failed_tests` array and `error` summary on failed runs.
+
 ## v1.7.2 (2026-12-24)
 
 - **Auto-detected `dist/` / `build/` / `out/` staging, pre-test stage builds, and post-apply build hints (`--stage-build`, `--include-dist`):** Automatically detects when selected tests read `dist/`, `build/`, or `out/` (such as static-site HTML tests and compiled CLI tests), copies existing output folders into staging without shared hardlinks, runs `scripts.pretest` and `scripts.build` inside `stageDir` when non-test files changed or output folders are missing, and emits `post_apply_build_recommended` when working-tree `dist/` should be refreshed after `apply` (with `--stage-build`, `--no-stage-build`, and `--include-dist` CLI, MCP, and `.nanite-swarm.json` / `.swarm-repo.json` overrides; standard unit-test staging stays under `50 ms` when tests do not read build output folders).

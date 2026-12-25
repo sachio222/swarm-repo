@@ -1,4 +1,4 @@
-// Pure-Node zero-worktree TypeScript, JavaScript/JSX (Vite, Next.js & Vanilla ESM), and Python repository engine (`swarm-repo` v1.7.2).
+// Pure-Node zero-worktree TypeScript, JavaScript/JSX (Vite, Next.js & Vanilla ESM), and Python repository engine (`swarm-repo` v1.7.3).
 // Provides 1-hop AST `.d.ts` / Python signature neighborhood slicing, compiler blast-radius discovery,
 // Vitest / Jest / `node:test` / custom `scripts.test` / `pytest` / `unittest` auto-detected FICLONE copy-on-write staging
 // (with `fs.cpSync` build-output copy-seeding, framework generated tsconfig/.d.ts seeding, and pre-test stage builds),
@@ -740,58 +740,971 @@ function createVirtualWorkspaceStage(repoRoot, stageParent, enclosingRoot) {
   return { stageContainer, stageDir, mirroredSiblings };
 }
 
-export function extractFailedTestFiles(rawOutput, chosenTests) {
+function countLeadingSpaces(line) {
+  let n = 0;
+  const s = String(line || '');
+  while (n < s.length && s.charCodeAt(n) === 32) n += 1;
+  return n;
+}
+
+function cleanDiagnosticFileLocation(rawCand) {
+  if (!rawCand) return { file: '', line: null };
+  let str = String(rawCand).trim().replace(/^['"]|['"]$/g, '');
+  let line = null;
+  const mLoc = str.match(/^(.*?):(\d+)(?::\d+)?$/);
+  if (mLoc && mLoc[1] && !/^[A-Za-z]$/.test(mLoc[1]) && !/^file$/i.test(mLoc[1])) {
+    str = mLoc[1];
+    line = Number(mLoc[2]);
+  }
+  if (str.startsWith('file://')) {
+    try {
+      str = fileURLToPath(str);
+    } catch {
+      const stripped = str.replace(/^file:\/\/\/([A-Za-z]:\/)/, '$1').replace(/^file:\/\//, '');
+      try {
+        str = decodeURIComponent(stripped);
+      } catch {
+        str = stripped;
+      }
+    }
+  }
+  const posix = toPosix(str).replace(/\\/g, '/').replace(/^\.\//, '');
+  return { file: posix, line: Number.isFinite(line) ? line : null };
+}
+
+function resolveStructuredTestFile(rawFile, normChosen, chosenSet) {
+  const { file: normRaw } = cleanDiagnosticFileLocation(rawFile);
+  if (!normRaw) return null;
+  if (chosenSet.has(normRaw)) return normRaw;
+  for (const ct of normChosen) {
+    if (normRaw === ct || normRaw.endsWith('/' + ct)) return ct;
+  }
+  if (normChosen.length > 0) {
+    const base = path.posix.basename(normRaw);
+    const baseMatches = normChosen.filter((ct) => path.posix.basename(ct) === base);
+    if (baseMatches.length === 1) return baseMatches[0];
+  }
+  const mStage = normRaw.match(/\/\.swarm-repo-stage-[^/]+\/[^/]+\/(.+)$/);
+  if (mStage && mStage[1]) return mStage[1];
+  if (normRaw.startsWith('/') || /^[A-Za-z]:\//.test(normRaw)) {
+    const mRelDir = normRaw.match(/\/((?:tests?|__tests__|specs?|src)\/.+)$/i);
+    if (mRelDir && mRelDir[1]) return mRelDir[1];
+    return path.posix.basename(normRaw);
+  }
+  return normRaw;
+}
+
+function compactFailureMessage(rawMsg, maxLen = 420) {
+  const txt = String(rawMsg || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (!txt) return '';
+  return txt.length > maxLen ? `${txt.slice(0, maxLen - 3)}...` : txt;
+}
+
+function unquoteYamlScalar(rhs) {
+  const s = String(rhs || '').trim();
+  if (!s) return '';
+  if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+    return s.slice(1, -1).replace(/''/g, "'");
+  }
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try {
+      return JSON.parse(s);
+    } catch {
+      return s.slice(1, -1);
+    }
+  }
+  return s;
+}
+
+function middleTruncateText(text, headLen, tailLen, maxCeiling = null) {
+  const src = String(text || '');
+  if (!src) return '';
+  let h = Math.max(0, headLen);
+  let t = Math.max(0, tailLen);
+  if (src.length <= h + t) return src;
+  let omitted = src.length - h - t;
+  let marker = `\n...[truncated ${omitted} chars]...\n`;
+  if (src.length <= h + t + marker.length && (maxCeiling === null || src.length <= maxCeiling)) {
+    return src;
+  }
+  if (maxCeiling !== null && h + t + marker.length > maxCeiling) {
+    const budget = Math.max(0, maxCeiling - marker.length - 4);
+    h = Math.min(h, Math.floor(budget * 0.75));
+    t = Math.min(t, Math.max(0, budget - h));
+    omitted = Math.max(1, src.length - h - t);
+    marker = `\n...[truncated ${omitted} chars]...\n`;
+    if (h + t + marker.length > maxCeiling) {
+      t = Math.max(0, maxCeiling - h - marker.length);
+    }
+  }
+  return `${src.slice(0, h)}${marker}${src.slice(src.length - t)}`;
+}
+
+const TAP_LOC_OR_FILE_TEST_RE =
+  /\b(?:location|file):\s*['"]?((?:file:\/\/\/?)?(?:[A-Za-z]:)?[^'"\n]+?\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|cjs|ts|js))(?::(\d+)(?::\d+)?)?['"]?/i;
+const STACK_TEST_FRAME_RE =
+  /(?:[( ]|^)((?:file:\/\/\/?)?(?:[A-Za-z]:)?[^\s():'"]+\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|cjs|ts|js))(?::(\d+)(?::\d+)?)?/i;
+const YAML_LOC_OR_FILE_ANY_RE = /^\s*(?:location|file):\s*['"]?([^'"\n]+?)(?::(\d+)(?::\d+)?)?['"]?\s*$/i;
+
+export function extractFailedTestFiles(rawOutput, chosenTests = []) {
   const clean = stripAnsi(rawOutput);
-  const chosenSet = new Set(chosenTests);
+  const normChosen = (Array.isArray(chosenTests) ? chosenTests : [])
+    .map((t) => toPosix(String(t || '')).replace(/^\.\//, ''))
+    .filter(Boolean);
+  const chosenSet = new Set(normChosen);
   const found = [];
   const addIfChosen = (cand) => {
     if (!cand) return;
-    const norm = toPosix(cand).replace(/^\.\//, '');
+    const { file: norm } = cleanDiagnosticFileLocation(cand);
+    if (!norm) return;
+    if (normChosen.length === 0) {
+      if (isTestPath(norm) && !found.includes(norm)) found.push(norm);
+      return;
+    }
     if (chosenSet.has(norm) && !found.includes(norm)) {
       found.push(norm);
       return;
     }
-    for (const ct of chosenTests) {
+    for (const ct of normChosen) {
       if ((norm.endsWith('/' + ct) || norm === ct) && !found.includes(ct)) {
         found.push(ct);
       }
     }
   };
 
-  // 1. Vitest / Jest summary lines (`FAIL  src/foo.test.tsx`, `FAIL  |web| src/foo.test.tsx`, `FAIL  node  tests/foo.test.ts`, `FAIL  [browser] src/foo.test.tsx`)
+  // 1. Vitest / Jest summary & header lines (`FAIL  src/foo.test.tsx`, `FAIL  |web| src/foo.test.tsx`, `× src/foo.test.ts`, `✕ src/foo.test.ts`, `● src/foo.test.ts`)
   for (const line of clean.split('\n')) {
     const mFail = line.match(
-      /^\s*(?:FAIL|❯|×|✖)\s+(?:(?:\|[^|]+\||\[[^\]]+\]|[A-Za-z0-9_:-]+)\s+)?([^\s:()[\]]+\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|cjs|ts|js))\b/i
+      /^\s*(?:FAIL|❯|×|✕|✖|●)\s+(?:(?:\|[^|]+\||\[[^\]]+\]|[A-Za-z0-9_:-]+)\s+)?([^\s:()[\]]+\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|cjs|ts|js))\b/i
     );
-    if (mFail) addIfChosen(mFail[1]);
+    if (mFail) {
+      addIfChosen(mFail[1]);
+      continue;
+    }
+    const mFailAny = line.match(
+      /^\s*(?:FAIL|❯|×|✕|✖|●)\b.*?([^\s:()[\]'"]+\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|cjs|ts|js))\b/i
+    );
+    if (mFailAny) addIfChosen(mFailAny[1]);
   }
 
-  // 2. Node TAP `not ok` blocks & `file:` YAML diagnostics / Subtest headers
+  // 2. Node 20-26 TAP `not ok` blocks & `location:` / `file:` / `stack:` YAML diagnostics / Subtest headers
   const lines = clean.split('\n');
-  let lastSubtestFile = null;
+  const subtestFileByIndent = new Map();
   for (let i = 0; i < lines.length; i++) {
     const ln = lines[i];
-    const mSub = ln.match(/^\s*# Subtest:\s+(.+?\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|ts|js))\s*$/i);
-    if (mSub) lastSubtestFile = mSub[1].trim();
-    if (/^\s*not ok \d+/.test(ln)) {
-      const mInline = ln.match(/not ok \d+\s+-\s+(.+?\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|ts|js))\b/i);
-      if (mInline) addIfChosen(mInline[1].trim());
-      else if (lastSubtestFile) addIfChosen(lastSubtestFile);
+    const mSub = ln.match(/^(\s*)# Subtest:\s+(.+?)\s*$/);
+    if (mSub) {
+      const subIndent = mSub[1].length;
+      const subTitle = mSub[2].trim();
+      if (
+        /\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|cjs|ts|js)$/i.test(subTitle) ||
+        normChosen.some((ct) => subTitle === ct || subTitle.endsWith('/' + ct))
+      ) {
+        subtestFileByIndent.set(subIndent, subTitle);
+      } else {
+        subtestFileByIndent.delete(subIndent);
+      }
+      continue;
+    }
+    const mOk = ln.match(/^(\s*)ok \d+\b/);
+    if (mOk) {
+      subtestFileByIndent.delete(mOk[1].length);
+      continue;
+    }
+    const mNotOk = ln.match(/^(\s*)not ok \d+\b/);
+    if (mNotOk && !/\s#\s*(?:TODO|SKIP)\b/i.test(ln)) {
+      const notOkIndent = mNotOk[1].length;
+      const mInline = ln.match(/not ok \d+\s+-\s+(.+?\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|cjs|ts|js))\b/i);
+      if (mInline) {
+        addIfChosen(mInline[1].trim());
+      } else if (subtestFileByIndent.has(notOkIndent)) {
+        addIfChosen(subtestFileByIndent.get(notOkIndent));
+      } else {
+        for (const [kIndent, kFile] of subtestFileByIndent.entries()) {
+          if (kIndent < notOkIndent) addIfChosen(kFile);
+        }
+      }
+      subtestFileByIndent.delete(notOkIndent);
 
-      // Scan ahead in the YAML block (`---` ... `...`) for `file:` or stack frames
-      for (let j = i + 1; j < Math.min(lines.length, i + 35); j++) {
+      // Scan ahead in the YAML block (`---` ... `...`) up to i + 500 for `location:`, `file:`, and stack frames
+      let inYaml = false;
+      let yamlIndent = notOkIndent + 2;
+      if (i + 1 < lines.length && /^\s*---\s*$/.test(lines[i + 1])) {
+        const yStartLead = countLeadingSpaces(lines[i + 1]);
+        if (yStartLead >= notOkIndent) {
+          inYaml = true;
+          yamlIndent = yStartLead;
+        }
+      }
+
+      for (let j = i + 1; j < Math.min(lines.length, i + 500); j++) {
         const yln = lines[j];
-        if (/^\s*(?:ok|not ok) \d+/.test(yln)) break;
-        const mFile = yln.match(/\bfile:\s*['"]?([^'":\n]+\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|ts|js))\b['"]?/i);
-        if (mFile) addIfChosen(mFile[1]);
-        for (const ct of chosenTests) {
-          if (yln.includes(ct)) addIfChosen(ct);
+        const yTrim = yln.trim();
+        const yLead = countLeadingSpaces(yln);
+        if (inYaml) {
+          if (j > i + 1 && yTrim === '...' && yLead <= yamlIndent) break;
+          if (j > i + 1 && yLead <= notOkIndent && /^(?:ok|not ok) \d+\b/.test(yTrim)) break;
+        } else if (/^(?:ok|not ok) \d+\b/.test(yTrim) || /^# Subtest:(?:\s|$)/.test(yTrim) || /^1\.\.\d+$/.test(yTrim)) {
+          break;
+        }
+
+        const mLocFile = yln.match(TAP_LOC_OR_FILE_TEST_RE);
+        if (mLocFile) addIfChosen(mLocFile[1]);
+        const mStack = yln.match(STACK_TEST_FRAME_RE);
+        if (mStack) addIfChosen(mStack[1]);
+        if (normChosen.length > 0) {
+          const mAnyLoc = yln.match(YAML_LOC_OR_FILE_ANY_RE);
+          if (mAnyLoc) addIfChosen(mAnyLoc[1]);
+          for (const ct of normChosen) {
+            if (yln.includes(ct)) addIfChosen(ct);
+          }
         }
       }
     }
   }
 
   return found;
+}
+
+export function extractStructuredTestFailures(rawOutput, chosenTests = []) {
+  const clean = stripAnsi(rawOutput).replace(/\r\n/g, '\n');
+  if (!clean.trim()) return [];
+  const normChosen = (Array.isArray(chosenTests) ? chosenTests : [])
+    .map((t) => toPosix(String(t || '')).replace(/^\.\//, ''))
+    .filter(Boolean);
+  const chosenSet = new Set(normChosen);
+  const lines = clean.split('\n');
+
+  const results = [];
+  const exactKeys = new Set();
+  const nullLineIndexByFileAndName = new Map();
+  const nonNullKeysByFileAndName = new Set();
+
+  const recordFailure = (entry) => {
+    const test_file = entry.test_file || null;
+    const test_name = String(entry.test_name || 'unnamed test').trim() || 'unnamed test';
+    const line = Number.isInteger(entry.line) && entry.line > 0 ? entry.line : null;
+    const message = compactFailureMessage(entry.message || '', 420);
+    const pairKey = `${test_file}::${test_name}`;
+    const fullKey = `${test_file}::${test_name}::${line}`;
+
+    if (exactKeys.has(fullKey)) {
+      if (message) {
+        const existing = results.find(
+          (r) => r.test_file === test_file && r.test_name === test_name && r.line === line
+        );
+        if (existing && (!existing.message || message.length > existing.message.length)) {
+          existing.message = message;
+        }
+      }
+      return;
+    }
+
+    if (line === null && nonNullKeysByFileAndName.has(pairKey)) {
+      return;
+    }
+
+    if (line !== null && nullLineIndexByFileAndName.has(pairKey)) {
+      const prevIdx = nullLineIndexByFileAndName.get(pairKey);
+      const prev = results[prevIdx];
+      if (prev) {
+        exactKeys.delete(`${test_file}::${test_name}::null`);
+        nullLineIndexByFileAndName.delete(pairKey);
+        prev.line = line;
+        if (message && (!prev.message || message.length >= prev.message.length)) {
+          prev.message = message;
+        }
+        exactKeys.add(fullKey);
+        nonNullKeysByFileAndName.add(pairKey);
+        return;
+      }
+    }
+
+    exactKeys.add(fullKey);
+    if (line === null) {
+      nullLineIndexByFileAndName.set(pairKey, results.length);
+    } else {
+      nonNullKeysByFileAndName.add(pairKey);
+    }
+    results.push({ test_file, test_name, line, message });
+  };
+
+  // 1. Node TAP (`not ok <num> - <title>`)
+  const tapConsumedLines = new Set();
+  const leafTapFailures = [];
+  const wrapperTapFailures = [];
+  const tapSubtestTitleByIndent = new Map();
+  const tapSubtestFileByIndent = new Map();
+
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    const mSub = ln.match(/^(\s*)# Subtest:\s+(.+?)\s*$/);
+    if (mSub) {
+      const subIndent = mSub[1].length;
+      const subTitle = mSub[2].trim();
+      tapSubtestTitleByIndent.set(subIndent, subTitle);
+      if (
+        /\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|cjs|ts|js)$/i.test(subTitle) ||
+        normChosen.some((ct) => subTitle === ct || subTitle.endsWith('/' + ct))
+      ) {
+        tapSubtestFileByIndent.set(subIndent, subTitle);
+      } else {
+        tapSubtestFileByIndent.delete(subIndent);
+      }
+      continue;
+    }
+
+    const mOk = ln.match(/^(\s*)ok \d+\b/);
+    if (mOk) {
+      tapSubtestTitleByIndent.delete(mOk[1].length);
+      tapSubtestFileByIndent.delete(mOk[1].length);
+      continue;
+    }
+
+    const mNotOk = ln.match(/^(\s*)not ok (\d+)(?:\s+-\s+(.*?))?\s*$/);
+    if (!mNotOk || /\s#\s*(?:TODO|SKIP)\b/i.test(ln)) continue;
+
+    tapConsumedLines.add(i);
+    const indent = mNotOk[1].length;
+    let title = (mNotOk[3] || '').trim() || tapSubtestTitleByIndent.get(indent) || `test #${mNotOk[2]}`;
+    tapSubtestTitleByIndent.delete(indent);
+
+    let failureType = null;
+    let rawFile = null;
+    let lineNum = null;
+    let stackFile = null;
+    let stackLine = null;
+    let errorMsg = '';
+
+    if (i + 1 < lines.length && /^\s*---\s*$/.test(lines[i + 1])) {
+      const yamlIndent = countLeadingSpaces(lines[i + 1]);
+      if (yamlIndent >= indent) {
+        tapConsumedLines.add(i + 1);
+        const yamlLines = [];
+        for (let j = i + 2; j < Math.min(lines.length, i + 500); j++) {
+          const yln = lines[j];
+          const yTrim = yln.trim();
+          const yLead = countLeadingSpaces(yln);
+          if (yTrim === '...' && yLead <= yamlIndent) {
+            tapConsumedLines.add(j);
+            break;
+          }
+          if (yLead <= indent && /^(?:ok|not ok) \d+\b/.test(yTrim)) {
+            break;
+          }
+          tapConsumedLines.add(j);
+          yamlLines.push(yln);
+        }
+
+        for (let k = 0; k < yamlLines.length; k++) {
+          const yln = yamlLines[k];
+          const yLead = countLeadingSpaces(yln);
+          const yTrim = yln.trim();
+
+          if (yLead === yamlIndent) {
+            const mFt = yTrim.match(/^failureType:\s*['"]?([A-Za-z0-9_]+)['"]?/i);
+            if (mFt) {
+              failureType = mFt[1];
+              continue;
+            }
+            const mLoc = yln.match(YAML_LOC_OR_FILE_ANY_RE);
+            if (mLoc && !rawFile) {
+              const parsedLoc = cleanDiagnosticFileLocation(
+                mLoc[2] ? `${mLoc[1]}:${mLoc[2]}` : mLoc[1]
+              );
+              rawFile = parsedLoc.file;
+              if (parsedLoc.line !== null) lineNum = parsedLoc.line;
+              continue;
+            }
+            const mErr = yTrim.match(/^error:\s*(.*)$/);
+            if (mErr) {
+              const rhs = mErr[1].trim();
+              if (/^[|>][-+]?$/.test(rhs)) {
+                const blockLines = [];
+                let m = k + 1;
+                while (m < yamlLines.length) {
+                  const bLn = yamlLines[m];
+                  const bTrim = bLn.trim();
+                  const bLead = countLeadingSpaces(bLn);
+                  if (bTrim.length > 0 && bLead <= yamlIndent) break;
+                  blockLines.push(bLn);
+                  m += 1;
+                }
+                const nonEmptyLeads = blockLines
+                  .filter((b) => b.trim().length > 0)
+                  .map((b) => countLeadingSpaces(b));
+                const stripCols = nonEmptyLeads.length > 0 ? Math.min(...nonEmptyLeads) : yamlIndent + 2;
+                errorMsg = blockLines.map((b) => (b.length >= stripCols ? b.slice(stripCols) : b.trim())).join('\n');
+                k = m - 1;
+                continue;
+              }
+              if (!rhs) {
+                const contLines = [];
+                let m = k + 1;
+                while (m < yamlLines.length) {
+                  const bLn = yamlLines[m];
+                  const bTrim = bLn.trim();
+                  const bLead = countLeadingSpaces(bLn);
+                  if (bTrim.length > 0 && bLead <= yamlIndent) break;
+                  contLines.push(bTrim);
+                  m += 1;
+                }
+                errorMsg = contLines.join(' ');
+                k = m - 1;
+                continue;
+              }
+              errorMsg = unquoteYamlScalar(rhs);
+              continue;
+            }
+          }
+
+          if (!stackFile) {
+            const mFrame = yln.match(STACK_TEST_FRAME_RE);
+            if (mFrame) {
+              stackFile = mFrame[1];
+              stackLine = mFrame[2] ? Number(mFrame[2]) : null;
+            } else if (normChosen.length > 0) {
+              for (const ct of normChosen) {
+                const idxCt = yln.indexOf(ct);
+                if (idxCt >= 0) {
+                  stackFile = ct;
+                  const after = yln.slice(idxCt + ct.length);
+                  const mAfterLine = after.match(/^:(\d+)/);
+                  if (mAfterLine) stackLine = Number(mAfterLine[1]);
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (!rawFile && stackFile) {
+      rawFile = stackFile;
+      if (lineNum === null && stackLine !== null) lineNum = stackLine;
+    } else if (rawFile && lineNum === null && stackLine !== null) {
+      lineNum = stackLine;
+    }
+
+    if (!rawFile) {
+      if (
+        /\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|cjs|ts|js)$/i.test(title) ||
+        normChosen.some((ct) => title === ct || title.endsWith('/' + ct))
+      ) {
+        rawFile = title;
+      } else if (tapSubtestFileByIndent.has(indent)) {
+        rawFile = tapSubtestFileByIndent.get(indent);
+      } else {
+        for (const [kIndent, kFile] of tapSubtestFileByIndent.entries()) {
+          if (kIndent < indent) rawFile = kFile;
+        }
+      }
+    }
+    tapSubtestFileByIndent.delete(indent);
+
+    // Enrich generic child-process exit error (`test failed`) with preceding `# Error ...` comment line if present
+    if (!errorMsg || errorMsg.trim() === 'test failed') {
+      for (let p = i - 1; p >= Math.max(0, i - 25); p--) {
+        const prevTrim = lines[p].trim();
+        if (/^(?:ok|not ok) \d+\b/.test(prevTrim)) break;
+        const mCommentErr = prevTrim.match(
+          /^#\s+((?:[A-Za-z0-9_.]*Error|ERR_[A-Za-z0-9_]+|AssertionError|SyntaxError|TypeError|ReferenceError)\b.*)$/
+        );
+        if (mCommentErr) {
+          errorMsg = mCommentErr[1].trim();
+          break;
+        }
+      }
+    }
+
+    const resolvedFile = rawFile ? resolveStructuredTestFile(rawFile, normChosen, chosenSet) : null;
+    if (resolvedFile && (title.includes('/.swarm-repo-stage-') || title === rawFile)) {
+      title = resolvedFile;
+    }
+
+    const item = {
+      test_file: resolvedFile,
+      test_name: title,
+      line: lineNum,
+      message: errorMsg,
+    };
+    if (failureType === 'subtestsFailed') {
+      wrapperTapFailures.push(item);
+    } else {
+      leafTapFailures.push(item);
+    }
+  }
+
+  if (leafTapFailures.length > 0) {
+    const leafFiles = new Set(leafTapFailures.map((f) => f.test_file).filter(Boolean));
+    for (const f of leafTapFailures) recordFailure(f);
+    for (const w of wrapperTapFailures) {
+      if (w.test_file && !leafFiles.has(w.test_file)) {
+        recordFailure(w);
+      }
+    }
+  } else if (wrapperTapFailures.length > 0) {
+    for (const w of wrapperTapFailures) recordFailure(w);
+  }
+
+  // 2. Vitest / Jest failure blocks & verbose lines
+  let currentSuiteFile = null;
+  const fileLevelFallbacks = new Map();
+  const leafFilesRecorded = new Set();
+
+  const scanJsFailureDetailsBelow = (startIdx, targetFile, maxLookahead = 22) => {
+    let msg = '';
+    let foundLine = null;
+    const msgLines = [];
+    for (let j = startIdx; j < Math.min(lines.length, startIdx + maxLookahead); j++) {
+      if (tapConsumedLines.has(j)) continue;
+      const dLn = lines[j];
+      const dTrim = dLn.trim();
+      if (!dTrim) continue;
+      if (
+        j > startIdx &&
+        (/^(?:FAIL|PASS)\s+/.test(dTrim) ||
+          /^●\s+/.test(dTrim) ||
+          /^(?:×|✕|✖)\s+/.test(dTrim) ||
+          /^[⎯─]{4,}/.test(dTrim) ||
+          /^Test Suites?:\s/i.test(dTrim))
+      ) {
+        break;
+      }
+
+      if (!msg) {
+        const mArrow = dTrim.match(/^→\s+(.+)$/);
+        if (mArrow) {
+          msg = mArrow[1].trim();
+        } else if (
+          /^(?:[A-Za-z0-9_.]*Error|AssertionError|expect\(.+?\)\.[A-Za-z0-9_]+)\b/.test(dTrim)
+        ) {
+          msgLines.push(dTrim);
+          for (let k = j + 1; k < Math.min(lines.length, j + 6); k++) {
+            const cTrim = lines[k].trim();
+            if (/^(?:Expected|Received|\+\s|-\s)/.test(cTrim)) {
+              msgLines.push(cTrim);
+            } else if (cTrim.startsWith('at ') || cTrim.startsWith('❯ ')) {
+              break;
+            }
+          }
+          msg = msgLines.join('\n');
+        }
+      }
+
+      if (foundLine === null) {
+        const mFrame = dLn.match(STACK_TEST_FRAME_RE);
+        if (mFrame && mFrame[2]) {
+          const frameResolved = resolveStructuredTestFile(mFrame[1], normChosen, chosenSet);
+          if (!targetFile || frameResolved === targetFile) {
+            foundLine = Number(mFrame[2]);
+          }
+        }
+      }
+    }
+    return { message: msg, line: foundLine };
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    if (tapConsumedLines.has(i)) continue;
+    const ln = lines[i];
+    const trimmed = ln.trim();
+    if (!trimmed) continue;
+
+    // 2a. Vitest `FAIL [|proj|] path/to/foo.test.ts > Suite > test name`
+    const mVitestFailLeaf = ln.match(
+      /^\s*FAIL\s+(?:(?:\|[^|]+\||\[[^\]]+\]|[A-Za-z0-9_:-]+)\s+)?([^\s>]+\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|cjs|ts|js))\s*>\s*(.+?)\s*$/i
+    );
+    if (mVitestFailLeaf) {
+      const tf = resolveStructuredTestFile(mVitestFailLeaf[1], normChosen, chosenSet);
+      currentSuiteFile = tf;
+      const tName = mVitestFailLeaf[2].replace(/\s+\[[^\]]+\]\s*$/, '').trim();
+      const details = scanJsFailureDetailsBelow(i + 1, tf, 24);
+      if (tf) leafFilesRecorded.add(tf);
+      recordFailure({
+        test_file: tf,
+        test_name: tName,
+        line: details.line,
+        message: details.message,
+      });
+      continue;
+    }
+
+    // 2b. Vitest / Jest suite file header without `>` (e.g. `FAIL src/foo.test.tsx`, `❯ tests/foo.test.ts (2 tests | 1 failed) 9ms`)
+    const mSuiteHeader = ln.match(
+      /^\s*(?:FAIL|❯)\s+(?:(?:\|[^|]+\||\[[^\]]+\]|[A-Za-z0-9_:-]+)\s+)?([^\s>()[\]]+\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|cjs|ts|js))(?:\s+\[[^\]]+\]|\s+\(\d+[^)]*\))?(?:\s+\d+(?:\.\d+)?\s*m?s)?\s*$/i
+    );
+    if (mSuiteHeader) {
+      const tf = resolveStructuredTestFile(mSuiteHeader[1], normChosen, chosenSet);
+      currentSuiteFile = tf;
+      if (tf && /^\s*FAIL\b/.test(ln) && !fileLevelFallbacks.has(tf)) {
+        const details = scanJsFailureDetailsBelow(i + 1, tf, 18);
+        fileLevelFallbacks.set(tf, {
+          test_file: tf,
+          test_name: '(suite)',
+          line: details.line,
+          message: details.message,
+        });
+      }
+      continue;
+    }
+
+    // 2c. Jest `● Suite › test name`
+    const mJestBullet = ln.match(/^\s*●\s+(.+?)\s*$/);
+    if (mJestBullet) {
+      const rawTitle = mJestBullet[1].trim();
+      if (rawTitle === 'Console') continue;
+      let tf = currentSuiteFile;
+      let tName = rawTitle;
+      const mFilePrefix = rawTitle.match(
+        /^([^\s>›]+\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|cjs|ts|js))\s*(?:>|›|:)\s*(.+)$/i
+      );
+      if (mFilePrefix) {
+        tf = resolveStructuredTestFile(mFilePrefix[1], normChosen, chosenSet);
+        tName = mFilePrefix[2].trim();
+      }
+      const details = scanJsFailureDetailsBelow(i + 1, tf, 26);
+      if (tf) leafFilesRecorded.add(tf);
+      recordFailure({
+        test_file: tf,
+        test_name: tName,
+        line: details.line,
+        message: details.message,
+      });
+      continue;
+    }
+
+    // 2d. Vitest verbose leaf `× Suite > test name` / `✕ test name` / `❯ tests/foo.test.ts > Suite > test name`
+    const mVerboseLeaf = ln.match(/^\s*(?:×|✕|✖|❯)\s+(.+?)\s*$/);
+    if (mVerboseLeaf) {
+      const body = mVerboseLeaf[1].trim();
+      // Skip stack location lines like `❯ tests/foo.test.ts:24:18`
+      if (/^[^\s>]+\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|cjs|ts|js):\d+/i.test(body)) {
+        continue;
+      }
+      if (ln.trimStart().startsWith('❯') && !body.includes('>')) {
+        continue;
+      }
+      let tf = currentSuiteFile;
+      let tName = body.replace(/\s+\d+(?:\.\d+)?\s*m?s$/, '').trim();
+      const mInlineFile = tName.match(
+        /^(?:(?:\|[^|]+\||\[[^\]]+\])\s+)?([^\s>]+\.(?:test|spec)\.(?:tsx|jsx|mts|cts|mjs|cjs|ts|js))(?:\s*>\s*(.+))?$/i
+      );
+      if (mInlineFile) {
+        tf = resolveStructuredTestFile(mInlineFile[1], normChosen, chosenSet);
+        if (!mInlineFile[2]) {
+          currentSuiteFile = tf;
+          const details = scanJsFailureDetailsBelow(i + 1, tf, 16);
+          if (tf && !fileLevelFallbacks.has(tf)) {
+            fileLevelFallbacks.set(tf, {
+              test_file: tf,
+              test_name: '(suite)',
+              line: details.line,
+              message: details.message,
+            });
+          }
+          continue;
+        }
+        tName = mInlineFile[2].trim();
+      }
+      const details = scanJsFailureDetailsBelow(i + 1, tf, 12);
+      if (tf) leafFilesRecorded.add(tf);
+      recordFailure({
+        test_file: tf,
+        test_name: tName,
+        line: details.line,
+        message: details.message,
+      });
+    }
+  }
+
+  for (const [tf, fb] of fileLevelFallbacks.entries()) {
+    if (!leafFilesRecorded.has(tf) && fb.message) {
+      recordFailure(fb);
+    }
+  }
+
+  // 3. Python `pytest` and `unittest`
+  const pytestTraceMeta = new Map();
+  let curPySectionFunc = null;
+  let curPyErrLines = [];
+  const flushPySection = (locFile, locLine) => {
+    if (!locFile) return;
+    const resolved = resolveStructuredTestFile(locFile, normChosen, chosenSet);
+    if (!resolved) return;
+    const key = curPySectionFunc ? `${resolved}::${curPySectionFunc}` : resolved;
+    if (!pytestTraceMeta.has(key)) {
+      pytestTraceMeta.set(key, {
+        line: locLine,
+        message: curPyErrLines.join('\n'),
+      });
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    if (tapConsumedLines.has(i)) continue;
+    const ln = lines[i];
+    const mSec = ln.match(/^_{4,}\s+(.+?)\s+_{4,}\s*$/);
+    if (mSec) {
+      curPySectionFunc = mSec[1].trim().replace(/\./g, '::');
+      curPyErrLines = [];
+      continue;
+    }
+    const mELine = ln.match(/^E\s{2,}(.+)$/);
+    if (mELine && curPyErrLines.length < 4) {
+      curPyErrLines.push(mELine[1].trim());
+      continue;
+    }
+    const mPyLoc = ln.match(/^([^\s:]+\.py):(\d+):\s*(.*)$/);
+    if (mPyLoc) {
+      flushPySection(mPyLoc[1], Number(mPyLoc[2]));
+    }
+  }
+
+  let matchedPytestSummary = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (tapConsumedLines.has(i)) continue;
+    const ln = lines[i];
+    const mPyFail = ln.match(/^\s*FAILED\s+([^\s:]+)::([^\s]+)(?:\s+-\s+(.*))?$/);
+    if (mPyFail) {
+      matchedPytestSummary = true;
+      const tf = resolveStructuredTestFile(mPyFail[1], normChosen, chosenSet);
+      const tName = mPyFail[2].trim();
+      const meta =
+        pytestTraceMeta.get(`${tf}::${tName}`) ||
+        pytestTraceMeta.get(`${tf}::${tName.split('::').pop()}`) ||
+        null;
+      recordFailure({
+        test_file: tf,
+        test_name: tName,
+        line: meta ? meta.line : null,
+        message: (mPyFail[3] || meta?.message || '').trim(),
+      });
+      continue;
+    }
+
+    const mUnittest = ln.match(/^\s*(?:FAIL|ERROR):\s+(test_[A-Za-z0-9_]+|[A-Za-z_][A-Za-z0-9_]*)\s+\(([^)]+)\)\s*$/);
+    if (mUnittest) {
+      const tName = mUnittest[1].trim();
+      const rawScope = mUnittest[2].trim();
+      let foundPyFile = null;
+      let foundPyLine = null;
+      let errLine = '';
+
+      for (let j = i + 1; j < Math.min(lines.length, i + 45); j++) {
+        const uLn = lines[j];
+        const uTrim = uLn.trim();
+        if (j > i + 2 && (/^={10,}$/.test(uTrim) || /^Ran \d+ tests?\b/i.test(uTrim))) break;
+        const mTbFile = uLn.match(/\bFile\s+"([^"]+\.py)"\s*,\s*line\s+(\d+)/);
+        if (mTbFile) {
+          const candResolved = resolveStructuredTestFile(mTbFile[1], normChosen, chosenSet);
+          if (
+            candResolved &&
+            (chosenSet.has(candResolved) || isPythonTestPath(candResolved) || !foundPyFile)
+          ) {
+            foundPyFile = candResolved;
+            foundPyLine = Number(mTbFile[2]);
+          }
+        } else if (
+          /^(?:[A-Za-z0-9_.]*(?:Error|Exception|Failure)|AssertionError)\b/.test(uTrim)
+        ) {
+          errLine = uTrim;
+        }
+      }
+
+      if (!foundPyFile) {
+        const dotted = rawScope.replace(/^unittest\.loader\._FailedTest\./, '');
+        const segs = dotted.split('.');
+        for (let len = segs.length; len >= 1; len--) {
+          const candPy = segs.slice(0, len).join('/') + '.py';
+          if (chosenSet.has(candPy)) {
+            foundPyFile = candPy;
+            break;
+          }
+          const hit = normChosen.find((ct) => ct === candPy || ct.endsWith('/' + candPy));
+          if (hit) {
+            foundPyFile = hit;
+            break;
+          }
+          if (normChosen.length === 0 && isPythonTestPath(candPy)) {
+            foundPyFile = candPy;
+            break;
+          }
+        }
+      }
+
+      recordFailure({
+        test_file: foundPyFile,
+        test_name: tName,
+        line: foundPyLine,
+        message: errLine,
+      });
+    }
+  }
+
+  if (!matchedPytestSummary) {
+    for (let i = 0; i < lines.length; i++) {
+      if (tapConsumedLines.has(i)) continue;
+      const mInlinePy = lines[i].match(/^\s*([^\s:]+\.py)::([^\s]+)\s+FAILED\b/);
+      if (mInlinePy) {
+        const tf = resolveStructuredTestFile(mInlinePy[1], normChosen, chosenSet);
+        const tName = mInlinePy[2].trim();
+        const meta =
+          pytestTraceMeta.get(`${tf}::${tName}`) ||
+          pytestTraceMeta.get(`${tf}::${tName.split('::').pop()}`) ||
+          null;
+        recordFailure({
+          test_file: tf,
+          test_name: tName,
+          line: meta ? meta.line : null,
+          message: meta?.message || '',
+        });
+      }
+    }
+  }
+
+  return results;
+}
+
+export function buildFailureFocusedSnippet(rawOutput, maxChars = 8000) {
+  const clean = stripAnsi(rawOutput).replace(/\r\n/g, '\n').trim();
+  if (!clean || clean.length <= maxChars) return clean;
+
+  const isTap = /^TAP version \d+/m.test(clean) || /^\s*not ok \d+(?:\s|$)/m.test(clean);
+  if (isTap) {
+    const lines = clean.split('\n');
+    const keptLines = [];
+    const truncLine = (ln) => (ln.length > 3200 ? middleTruncateText(ln, 2000, 700) : ln);
+
+    const skipYamlAfter = (idx, parentIndent) => {
+      if (idx >= lines.length || !/^\s*---\s*$/.test(lines[idx])) return idx;
+      const yamlIndent = countLeadingSpaces(lines[idx]);
+      if (yamlIndent < parentIndent) return idx;
+      let cur = idx + 1;
+      while (cur < lines.length) {
+        const t = lines[cur].trim();
+        const lead = countLeadingSpaces(lines[cur]);
+        if (t === '...' && lead <= yamlIndent) return cur + 1;
+        if (lead <= parentIndent && /^(?:ok|not ok) \d+\b/.test(t)) return cur;
+        cur += 1;
+      }
+      return cur;
+    };
+
+    const emitFailureYaml = (idx, parentIndent) => {
+      if (idx >= lines.length || !/^\s*---\s*$/.test(lines[idx])) return idx;
+      const yamlIndent = countLeadingSpaces(lines[idx]);
+      if (yamlIndent < parentIndent) return idx;
+      keptLines.push(lines[idx]);
+      let cur = idx + 1;
+      while (cur < lines.length) {
+        const rawLn = lines[cur];
+        const trimmed = rawLn.trim();
+        const lead = countLeadingSpaces(rawLn);
+        if (trimmed === '...' && lead <= yamlIndent) {
+          keptLines.push(rawLn);
+          return cur + 1;
+        }
+        if (lead <= parentIndent && /^(?:ok|not ok) \d+\b/.test(trimmed)) {
+          return cur;
+        }
+        if (
+          lead === yamlIndent &&
+          /^(?:error|expected|actual|message|diff):\s*(?:[|>][-+]?)?\s*$/.test(trimmed)
+        ) {
+          keptLines.push(rawLn);
+          cur += 1;
+          const blockLines = [];
+          while (cur < lines.length) {
+            const bLn = lines[cur];
+            const bTrim = bLn.trim();
+            const bLead = countLeadingSpaces(bLn);
+            if (bTrim.length > 0 && bLead <= yamlIndent) break;
+            blockLines.push(bLn);
+            cur += 1;
+          }
+          const blockBody = blockLines.join('\n');
+          if (blockBody.length > 3200) {
+            const pad = ' '.repeat(yamlIndent + 2);
+            const omitted = blockBody.length - 2000 - 700;
+            keptLines.push(
+              `${blockBody.slice(0, 2000)}\n${pad}...[truncated ${omitted} chars]...\n${blockBody.slice(blockBody.length - 700)}`
+            );
+          } else {
+            for (const bLn of blockLines) keptLines.push(truncLine(bLn));
+          }
+          continue;
+        }
+        keptLines.push(truncLine(rawLn));
+        cur += 1;
+      }
+      return cur;
+    };
+
+    let i = 0;
+    while (i < lines.length) {
+      const ln = lines[i];
+      const trimmed = ln.trim();
+      const lead = countLeadingSpaces(ln);
+
+      if (/^# Subtest:(?:\s|$)/.test(trimmed) && i + 1 < lines.length) {
+        const nextTrim = lines[i + 1].trim();
+        const nextLead = countLeadingSpaces(lines[i + 1]);
+        if (nextLead === lead && /^ok \d+\b/.test(nextTrim)) {
+          i = skipYamlAfter(i + 2, nextLead);
+          continue;
+        }
+      }
+
+      if (/^ok \d+\b/.test(trimmed)) {
+        i = skipYamlAfter(i + 1, lead);
+        while (keptLines.length > 0) {
+          const last = keptLines[keptLines.length - 1];
+          const lastTrim = last.trim();
+          const lastLead = countLeadingSpaces(last);
+          if (/^1\.\.\d+$/.test(lastTrim) && lastLead > lead) {
+            keptLines.pop();
+            continue;
+          }
+          if (/^# Subtest:(?:\s|$)/.test(lastTrim) && lastLead === lead) {
+            keptLines.pop();
+          }
+          break;
+        }
+        continue;
+      }
+
+      if (/^not ok \d+\b/.test(trimmed)) {
+        keptLines.push(truncLine(ln));
+        i = emitFailureYaml(i + 1, lead);
+        continue;
+      }
+
+      keptLines.push(truncLine(ln));
+      i += 1;
+    }
+
+    const focused = keptLines.join('\n').trim();
+    if (focused.length <= maxChars) return focused;
+    const headLen = Math.floor(maxChars * 0.72);
+    const tailLen = Math.floor(maxChars * 0.24);
+    return middleTruncateText(focused, headLen, tailLen, maxChars);
+  }
+
+  // Non-TAP smart compaction (Vitest / Jest / pytest / unittest / custom script)
+  const mFail = clean.match(
+    /^\s*(?:FAIL\b|FAILED\b|ERROR:\s|●\s|×\s|✕\s|✖\s|===+\s*(?:FAILURES|ERRORS)|AssertionError\b|[A-Za-z0-9_]*Error:|Traceback \(most recent call last\))/m
+  );
+  const startIdx = mFail && typeof mFail.index === 'number' ? Math.max(0, mFail.index - 200) : 0;
+  const focused = startIdx > 0 ? clean.slice(startIdx).trimStart() : clean;
+  if (focused.length <= maxChars) return focused;
+  const headLen = Math.floor(maxChars * 0.72);
+  const tailLen = Math.floor(maxChars * 0.24);
+  return middleTruncateText(focused, headLen, tailLen, maxChars);
 }
 
 function formatBrokenUrlsSummary(brokenUrls = []) {
@@ -2314,6 +3227,7 @@ export class RepoEngine {
           tests_selected: 0,
           tests_total_files: allStageTests.length,
           verified_test_files: [],
+          failed_tests: [],
           attributed_failures: [],
           ...(verifyUrls === true && urlCheck ? { url_verification: urlCheck } : {}),
         };
@@ -2567,7 +3481,8 @@ export class RepoEngine {
                   tests_total_files: allStageTests.length,
                   verified_test_files: [],
                   stage_build: stageBuildMeta,
-                  error: `Stage build ('${bRes.script}') failed before tests could run: ${bRes.out.slice(-600)}`,
+                  error: `Stage build ('${bRes.script}') failed before tests could run: ${buildFailureFocusedSnippet(bRes.out, 2000)}`,
+                  failed_tests: [],
                   attributed_failures: [
                     {
                       test_file: `(stage-build:${bRes.script})`,
@@ -2578,7 +3493,8 @@ export class RepoEngine {
                         (f) => cleanOverlay[f] !== null && !isTestPath(f)
                       ),
                       direct_imports: [],
-                      error: bRes.out.slice(-2500),
+                      failed_tests: [],
+                      error: buildFailureFocusedSnippet(bRes.out, 8000),
                     },
                   ],
                 };
@@ -2611,20 +3527,30 @@ export class RepoEngine {
       }
 
       const attributed = [];
+      let structuredFailures = [];
+      let parsedFails = [];
       if (runRes.status !== 0 || runRes.failed > 0) {
-        const parsedFails = isPythonRunner
+        parsedFails = isPythonRunner
           ? extractFailedPythonTestFiles(runRes.out, chosenTests)
           : extractFailedTestFiles(runRes.out, chosenTests);
+        structuredFailures = extractStructuredTestFailures(runRes.out, chosenTests);
+        for (const sf of structuredFailures) {
+          if (sf.test_file && chosenTests.includes(sf.test_file) && !parsedFails.includes(sf.test_file)) {
+            parsedFails.push(sf.test_file);
+          }
+        }
         if (runRes.timedOut) {
+          const timeoutTarget = parsedFails[0] || '(suite-timeout)';
           attributed.push({
-            test_file: parsedFails[0] || '(suite-timeout)',
+            test_file: timeoutTarget,
             timed_out: true,
             timeout_ms: effectiveTimeoutMs,
             is_new_test: false,
             is_modified_test: false,
             suspect_src_files: Object.keys(cleanOverlay).filter((f) => cleanOverlay[f] !== null),
             direct_imports: [],
-            error: runRes.out.trim().slice(-2500),
+            failed_tests: structuredFailures.filter((f) => !f.test_file || f.test_file === timeoutTarget),
+            error: buildFailureFocusedSnippet(runRes.out, 8000),
           });
         } else {
           const idxFiles = (await this.index()).files || {};
@@ -2657,7 +3583,7 @@ export class RepoEngine {
           // Fast single-pass attribution: inspect ONLY the failed test files extracted from the parallel run output!
           const candidates =
             parsedFails.length > 0
-              ? parsedFails.slice(0, 4)
+              ? parsedFails.slice(0, 12)
               : runner.kind === 'script'
                 ? ['(package.json:scripts.test)']
                 : chosenTests.slice(0, 6);
@@ -2668,12 +3594,14 @@ export class RepoEngine {
 
           for (const tf of candidates) {
             let errSnip = '';
+            let trOutUsed = false;
+            let rawSourceForTf = runRes.out;
             if (
               runner.kind === 'script' ||
               chosenTests.length === 1 ||
               (parsedFails.length === 1 && runFullSuite)
             ) {
-              errSnip = runRes.out.trim().slice(-2500);
+              errSnip = buildFailureFocusedSnippet(runRes.out, 8000);
             } else {
               const tr = this._execRunnerOnFiles(
                 runner,
@@ -2685,7 +3613,27 @@ export class RepoEngine {
                 { runFullSuite: false }
               );
               if (tr.status === 0 && tr.failed === 0) continue;
-              errSnip = tr.out.trim().slice(-2500);
+              trOutUsed = true;
+              rawSourceForTf = tr.out;
+              errSnip = buildFailureFocusedSnippet(tr.out, 8000);
+            }
+
+            let fileStructured = trOutUsed
+              ? extractStructuredTestFailures(rawSourceForTf, [tf])
+              : structuredFailures.filter((f) => !f.test_file || f.test_file === tf);
+            if (trOutUsed && fileStructured.length === 0) {
+              fileStructured = structuredFailures.filter((f) => f.test_file === tf);
+            } else if (trOutUsed && fileStructured.length > 0) {
+              const seenTopKeys = new Set(
+                structuredFailures.map((f) => `${f.test_file}::${f.test_name}::${f.line}`)
+              );
+              for (const fsItem of fileStructured) {
+                const k = `${fsItem.test_file}::${fsItem.test_name}::${fsItem.line}`;
+                if (!seenTopKeys.has(k)) {
+                  seenTopKeys.add(k);
+                  structuredFailures.push(fsItem);
+                }
+              }
             }
 
             const isActualTestSpec = (f) =>
@@ -2716,6 +3664,7 @@ export class RepoEngine {
                     ? closure.slice(0, 12)
                     : nonTestOverlaySuspects,
               direct_imports: direct,
+              failed_tests: fileStructured,
               error: errSnip,
             });
           }
@@ -2723,6 +3672,24 @@ export class RepoEngine {
       }
 
       const ok = runRes.status === 0 && runRes.failed === 0;
+      let failureSummaryError = null;
+      if (!ok) {
+        if (structuredFailures.length > 0) {
+          const preview = structuredFailures
+            .slice(0, 5)
+            .map(
+              (f) =>
+                `${f.test_file || 'test'}${f.line ? ':' + f.line : ''} ("${f.test_name}")${f.message ? ': ' + f.message.slice(0, 180).replace(/\s+/g, ' ') : ''}`
+            )
+            .join(' | ');
+          failureSummaryError = `${structuredFailures.length} test(s) failed -> ${preview}${structuredFailures.length > 5 ? ` (+${structuredFailures.length - 5} more)` : ''}`;
+        } else if (parsedFails.length > 0) {
+          failureSummaryError = `Test suite failed in ${parsedFails.join(', ')}: ${buildFailureFocusedSnippet(runRes.out, 600).replace(/\s+/g, ' ')}`;
+        } else {
+          failureSummaryError = `Test suite failed: ${buildFailureFocusedSnippet(runRes.out, 600).replace(/\s+/g, ' ')}`;
+        }
+      }
+
       const elapsedS = Math.round(performance.now() - t0) / 1000;
       recordRepoEvent(this.repo, 'staging.verified', {
         ok,
@@ -2753,6 +3720,8 @@ export class RepoEngine {
         tests_selected: chosenTests.length,
         tests_total_files: allStageTests.length,
         verified_test_files: ok ? chosenTests : [],
+        failed_tests: ok ? [] : structuredFailures,
+        ...(ok ? {} : { error: failureSummaryError }),
         attributed_failures: attributed,
         ...(stageBuildMeta || dirsToSeed.length > 0
           ? { stage_build: stageBuildMeta || { ok: true, ran: false, seeded_dirs: seededDirs } }
@@ -2837,6 +3806,7 @@ export class RepoEngine {
       txId = null,
       expectedVersion = null,
       owner = null,
+      ownerPid = null,
       allowSharedTx = false,
       correlationId = null,
       _testFailAtWriteIndex = -1,
@@ -2847,30 +3817,66 @@ export class RepoEngine {
     return withFileLock(
       promoteLockPath,
       async () => {
+        const hasDirectOverlay = Boolean(
+          overlay && typeof overlay === 'object' && !Array.isArray(overlay) && Object.keys(overlay).length > 0
+        );
         let effectiveOverlay = overlay || {};
         let rebasedShards = [];
+        let tx = null;
+        let autoCreatedTx = false;
 
-        // 1. Transaction confirmation, owner lease guard, CAS version guard, and stale-base disk-drift check
+        // 1. Transaction confirmation (or auto-staging when a direct overlay accompanies a fresh txId),
+        //    owner lease guard, CAS version guard, and stale-base disk-drift check
         if (txId) {
-          const tx = await this.txGet(txId);
+          tx = await this.txGet(txId);
           if (!tx.exists) {
-            recordRepoEvent(this.repo, 'apply.blocked', {
-              ok: false,
-              error_code: SWARM_ERROR_CODES.TX_NOT_FOUND,
-              tx_id: txId,
+            if (!hasDirectOverlay) {
+              recordRepoEvent(this.repo, 'apply.blocked', {
+                ok: false,
+                error_code: SWARM_ERROR_CODES.TX_NOT_FOUND,
+                tx_id: txId,
+              });
+              return {
+                ok: false,
+                error_code: SWARM_ERROR_CODES.TX_NOT_FOUND,
+                stage: 'tx_lookup',
+                tx_id: txId,
+                error: `Transaction '${txId}' does not exist or was already cleared. Refusing to apply an empty overlay.`,
+                overlay_errors: [],
+                downstream_errors: [],
+                test_passed: 0,
+                test_failed: 0,
+                attributed_failures: [],
+              };
+            }
+            const putRes = await this.txPut(txId, overlay, false, {
+              expectedVersion,
+              owner,
+              ownerPid,
+              allowSharedTx,
             });
-            return {
-              ok: false,
-              error_code: SWARM_ERROR_CODES.TX_NOT_FOUND,
-              stage: 'tx_lookup',
-              tx_id: txId,
-              error: `Transaction '${txId}' does not exist or was already cleared. Refusing to apply an empty overlay.`,
-              overlay_errors: [],
-              downstream_errors: [],
-              test_passed: 0,
-              test_failed: 0,
-              attributed_failures: [],
-            };
+            if (
+              !putRes.ok &&
+              putRes.error_code &&
+              putRes.error_code !== SWARM_ERROR_CODES.CLAIM_CONFLICT &&
+              !(allowEnvFiles && putRes.error_code === SWARM_ERROR_CODES.PATH_SANDBOX)
+            ) {
+              recordRepoEvent(this.repo, 'apply.blocked', {
+                ok: false,
+                error_code: putRes.error_code,
+                tx_id: txId,
+              });
+              return {
+                ...putRes,
+                overlay_errors: putRes.overlay_errors || [],
+                downstream_errors: putRes.downstream_errors || [],
+                test_passed: 0,
+                test_failed: 0,
+                attributed_failures: [],
+              };
+            }
+            autoCreatedTx = Boolean(putRes.tx_id);
+            tx = await this.txGet(txId);
           }
           if (!allowSharedTx && tx.owner && owner && tx.owner !== owner && tx.lease_active !== false) {
             const ownerMismatchCode = SWARM_ERROR_CODES.TX_OWNER_MISMATCH || 'SWARM_E_TX_OWNER_MISMATCH';
@@ -2896,7 +3902,12 @@ export class RepoEngine {
               attributed_failures: [],
             };
           }
-          if (expectedVersion !== null && expectedVersion !== undefined && tx.version !== Number(expectedVersion)) {
+          if (
+            !autoCreatedTx &&
+            expectedVersion !== null &&
+            expectedVersion !== undefined &&
+            tx.version !== Number(expectedVersion)
+          ) {
             recordRepoEvent(this.repo, 'apply.blocked', {
               ok: false,
               error_code: SWARM_ERROR_CODES.TX_CAS_MISMATCH,
@@ -2953,6 +3964,9 @@ export class RepoEngine {
         // 2. Sandbox & payload validation
         const val = normalizeAndValidateOverlay(this.repo, effectiveOverlay, { allowEnvFiles });
         if (!val.ok) {
+          if (autoCreatedTx && txId) {
+            await this.txClear(txId, { owner, forceAll: Boolean(allowSharedTx) });
+          }
           recordRepoEvent(this.repo, 'apply.blocked', {
             ok: false,
             error_code: val.error_code,
@@ -2968,6 +3982,94 @@ export class RepoEngine {
           };
         }
         const cleanOverlay = val.normalized;
+
+        // 2b. Peer-window Air-Traffic Control conflict guard
+        if (owner && !allowSharedTx && Object.keys(cleanOverlay).length > 0) {
+          const airTraffic = await this._getAirTrafficSafe({ viewerOwner: owner, excludeTxId: txId });
+          const peerConflicts = [];
+          const cleanKeys = Object.keys(cleanOverlay).sort();
+          for (const peer of airTraffic.active_peers || []) {
+            if (!peer || !peer.owner || peer.owner === owner || peer.lease_active === false) continue;
+            for (const rel of cleanKeys) {
+              const isMyShardedTarget = Boolean(
+                tx &&
+                  tx.shards &&
+                  Object.prototype.hasOwnProperty.call(tx.shards, rel) &&
+                  !(hasDirectOverlay && Object.prototype.hasOwnProperty.call(overlay, rel))
+              );
+              const peerHasShardsOnRel = Boolean(
+                peer.sharded_targets &&
+                  Object.prototype.hasOwnProperty.call(peer.sharded_targets, rel) &&
+                  !(Array.isArray(peer.claimed_files) && peer.claimed_files.includes(rel))
+              );
+
+              if (isMyShardedTarget && peerHasShardsOnRel) {
+                const peerShardSet = new Set(
+                  Array.isArray(peer.sharded_targets[rel]) ? peer.sharded_targets[rel] : []
+                );
+                const myShardKeys = Array.from(
+                  new Set([
+                    ...(Array.isArray(tx.shards[rel]?.shard_keys) ? tx.shards[rel].shard_keys : []),
+                    ...Object.keys(tx.shards[rel]?.entries || {}).filter(
+                      (k) => tx.shards[rel].entries[k] !== undefined
+                    ),
+                  ])
+                );
+                const overlappingKeys = myShardKeys.filter((k) => peerShardSet.has(k));
+                if (overlappingKeys.length > 0) {
+                  peerConflicts.push({
+                    file: rel,
+                    kind: 'shard_key_overlap',
+                    conflicting_shard_keys: overlappingKeys,
+                    other_tx_id: peer.tx_id,
+                    other_owner: peer.owner,
+                    other_intent: peer.intent || null,
+                    age_s: peer.age_s ?? 0,
+                  });
+                }
+              } else if (
+                (Array.isArray(peer.claimed_files) && peer.claimed_files.includes(rel)) ||
+                (Array.isArray(peer.staged_files) && peer.staged_files.includes(rel)) ||
+                (peer.sharded_targets && Object.prototype.hasOwnProperty.call(peer.sharded_targets, rel))
+              ) {
+                peerConflicts.push({
+                  file: rel,
+                  other_tx_id: peer.tx_id,
+                  other_owner: peer.owner,
+                  other_intent: peer.intent || null,
+                  age_s: peer.age_s ?? 0,
+                });
+              }
+            }
+          }
+
+          if (peerConflicts.length > 0) {
+            if (autoCreatedTx && txId) {
+              await this.txClear(txId, { owner, forceAll: Boolean(allowSharedTx) });
+            }
+            recordRepoEvent(this.repo, 'apply.blocked', {
+              ok: false,
+              error_code: SWARM_ERROR_CODES.CLAIM_CONFLICT,
+              stage: 'air_traffic_claim',
+              tx_id: txId,
+              conflicts: peerConflicts.length,
+            });
+            return {
+              ok: false,
+              error_code: SWARM_ERROR_CODES.CLAIM_CONFLICT,
+              stage: 'air_traffic_claim',
+              tx_id: txId,
+              conflicts: peerConflicts,
+              active_peers: airTraffic.active_peers,
+              error: `Refusing to apply ${peerConflicts.length} file(s) actively claimed or staged by another agent window (${peerConflicts.map((c) => `${c.file} -> ${c.other_owner}${c.other_intent ? ' ("' + c.other_intent + '")' : ''}`).join(', ')}). Coordinate disjoint targets or wait for the peer session to promote first.`,
+              overlay_errors: [],
+              downstream_errors: [],
+              test_passed: 0,
+              test_failed: 0,
+              attributed_failures: [],
+            };
+          }
+        }
 
         // 3. Git dirty-file overwrite guard (exempting files auto-rebased onto a clean WAL commit from a concurrent window)
         if (!allowDirty) {
@@ -3354,7 +4456,7 @@ export class RepoEngine {
           ? `Executed '${smokeTarget}' cleanly via '${runner.kind}' (${smokeVer.elapsed_s} s)`
           : needsPlaywright
             ? `Browser test '${smokeTarget}' requires Playwright browsers (run 'npx playwright install')`
-            : `Smoke test '${smokeTarget}' failed in '${runner.kind}': ${errSnip.slice(-220).replace(/\s+/g, ' ')}`,
+            : `Smoke test '${smokeTarget}' failed in '${runner.kind}': ${buildFailureFocusedSnippet(errSnip, 220).replace(/\s+/g, ' ')}`,
         advice: smokeVer.ok
           ? 'Copy-on-write staging verified end-to-end test execution with 0 working-tree writes.'
           : needsPlaywright

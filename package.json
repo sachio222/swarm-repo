@@ -1,6 +1,6 @@
 {
   "name": "swarm-repo",
-  "version": "1.7.2",
+  "version": "1.7.3",
   "description": "Multi-agent Air-Traffic Control Tower for zero-worktree TypeScript, JavaScript/ESM, Vite, Next.js, and Python waves: 1-hop AST slicing, sub-file keyed sharding, RAM blast-radius checking, WAL undo, and MCP server.",
   "license": "MIT",
   "author": "Jake Krajewski",

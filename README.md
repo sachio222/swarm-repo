@@ -1,4 +1,4 @@
-# `swarm-repo` (v1.7.2)
+# `swarm-repo` (v1.7.3)
 
 [![Cross-OS Smoke & Transaction CI](https://github.com/sachio222/swarm-repo/actions/workflows/ci.yml/badge.svg)](https://github.com/sachio222/swarm-repo/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/swarm-repo?color=10E589&label=npm)](https://www.npmjs.com/package/swarm-repo)
@@ -13,7 +13,7 @@
 - **3 concurrent coding sessions on 1 checkout (`NextShop`):** 3 top-level agents editing shared `commerce.ts` and `router.ts` at the same time merged in RAM via `txCompose` in **`31.4 s` (`0` worktrees, `-34.6%` token cost)** vs **`75.9 s`** across 3 Git worktrees (`2.42x` faster).
 - **Zero-`tsconfig` Vite 6 + React 19 `.jsx` feature wave (`swarm-lab/hub`):** Synthesized an in-memory `allowJs` graph, built 3 new `.js`/`.jsx` UI modules, updated `src/App.jsx`, verified `6/6` `.test.js`/`.test.jsx` suites (`0` retries), and passed production `vite build` (`4,583` modules in `2.55 s`) in **`38.3 s`**.
 
-## Air-Traffic Control Tower: Running Multiple Agents on One Checkout (`v1.7.2`)
+## Air-Traffic Control Tower: Running Multiple Agents on One Checkout (`v1.7.3`)
 
 When two or more open agent windows (Antigravity, Claude Code, Cursor, or Codex) run at the same time on one repository checkout, they coordinate automatically through the shared local Unix-socket (or Windows named-pipe) RAM daemon:
 
@@ -63,7 +63,7 @@ npx swarm-repo map "Return the official state wildlife hunting regulations URL" 
 - **4 deterministic shard assembly modes:** `'object'` (sorted JS/TS exported object literal, optional `--as-const` and `--raw-expr`), `'json'` (sorted JSON object), `'python-dict'` (sorted Python dictionary literal), and `'barrel'` (`export *` / named barrel re-exports), plus `null` tombstones to remove a key.
 - **Opt-in `--verify-urls` (`verify_urls: true`):** Performs `0` network calls by default; when enabled on `verify`, `apply`, `run`, or `map`, runs concurrent HTTP HEAD/GET checks across URLs in the candidate overlay and blocks promotion if dead `404` URLs are present.
 
-## Distributed Safety & Crash-Recovery Guarantees (`v1.7.2`)
+## Distributed Safety & Crash-Recovery Guarantees (`v1.7.3`)
 
 - **Dirty-Worktree & Branch-Drift Refusal (`SWARM_E_DIRTY_WORKTREE`, `SWARM_E_STALE_BASE`):** Promotion blocks overwriting uncommitted Git edits unless `--allow-dirty` is passed, and blocks promoting transactions whose underlying disk files drifted after `tx_id` opened unless `--allow-stale` is passed (while auto-rebasing disjoint `txShard` additions across concurrent agent windows).
 - **True Copy-on-Write (`COPYFILE_FICLONE`) Isolated Staging Inodes:** Replaces shared `fs.linkSync` hardlinks in staging with `COPYFILE_FICLONE` copy-on-write clones (with automatic `copyFileSync` fallback) so every staged file receives an independent inode and in-place `fs.writeFileSync` (`O_TRUNC`) writes by tests, SQLite fixtures, snapshots, or codegen never mutate checkout files.

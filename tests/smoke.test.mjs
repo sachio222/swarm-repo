@@ -4,10 +4,10 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { RepoEngine, extractVitestScriptConfig, findEnclosingWorkspaceRoot } from '../src/engine.mjs';
+import { RepoEngine, buildFailureFocusedSnippet, extractStructuredTestFailures, extractVitestScriptConfig, findEnclosingWorkspaceRoot } from '../src/engine.mjs';
 import { initRepository } from '../src/init.mjs';
 
-test('swarm-repo v1.7.2 cross-OS Air-Traffic Control Tower, COW stage-build, sub-file keyed sharding, zero-config browser ES modules, Python 3 AST waves, WAL apply, and undo', async (t) => {
+test('swarm-repo v1.7.3 cross-OS Air-Traffic Control Tower, direct-overlay tx auto-open, leaf failure attribution, COW stage-build, sub-file keyed sharding, zero-config browser ES modules, Python 3 AST waves, WAL apply, and undo', async (t) => {
   const parsed = extractVitestScriptConfig({
     scripts: { test: 'vitest run --project node --project browser' },
   });
@@ -121,5 +121,52 @@ test('swarm-repo v1.7.2 cross-OS Air-Traffic Control Tower, COW stage-build, sub
   );
   assert.equal(ownerHijack.ok, false);
   assert.equal(ownerHijack.error_code, 'SWARM_E_TX_OWNER_MISMATCH');
+  await eng.txClear(null, { forceAll: true });
+
+  // 4. v1.7.3: Direct applyVerified on unopened txId + peer-window claim block + leaf TAP failure parser
+  const claimA2 = await eng.txClaim('win-a2', {
+    files: ['src/math.ts'],
+    owner: 'antigravity-1001-a1b2',
+    intent: 'Hold math.ts in Window A',
+  });
+  assert.equal(claimA2.ok, true);
+  const blockedDirect = await eng.applyVerified(
+    { 'src/math.ts': 'export const OVERWRITE = 1;\n' },
+    { txId: 'unclaimed-win-b', owner: 'claude-code-2002-c3d4', selective: true, allowDirty: true }
+  );
+  assert.equal(blockedDirect.ok, false);
+  assert.equal(blockedDirect.error_code, 'SWARM_E_CLAIM_CONFLICT');
+
+  const directPromote = await eng.applyVerified(
+    {
+      ...comp.disjoint_overlay,
+      'src/direct_v173.ts': 'export const DIRECT_V173 = 173;\n',
+    },
+    { txId: 'unopened-ci-tx', owner: 'claude-code-2002-c3d4', selective: true, allowDirty: true }
+  );
+  assert.equal(directPromote.ok, true, JSON.stringify(directPromote));
+  assert.equal(fs.existsSync(path.join(web, 'src/direct_v173.ts')), true);
+
+  const sampleTap = [
+    'TAP version 13',
+    '# Subtest: harvest deadline 15-day badge',
+    'not ok 1 - harvest deadline 15-day badge',
+    '  ---',
+    '  duration_ms: 4.1',
+    "  location: '/repo/tests/edition.test.mjs:17:1'",
+    "  failureType: 'testCodeFailure'",
+    "  error: |-",
+    '    Expected HTML (' + 'x'.repeat(3600) + ') to match /Within 15 days/',
+    '  ...',
+    ...Array.from({ length: 10 }, (_, idx) => `# Subtest: ok check #${idx + 2}\nok ${idx + 2} - ok check #${idx + 2}`),
+    '1..11',
+  ].join('\n');
+  const parsedFailures = extractStructuredTestFailures(sampleTap, ['tests/edition.test.mjs']);
+  assert.equal(parsedFailures.length, 1);
+  assert.equal(parsedFailures[0].test_name, 'harvest deadline 15-day badge');
+  assert.equal(parsedFailures[0].test_file, 'tests/edition.test.mjs');
+  assert.equal(parsedFailures[0].line, 17);
+  const focused = buildFailureFocusedSnippet(sampleTap, 8000);
+  assert.match(focused, /not ok 1 - harvest deadline 15-day badge/);
   await eng.txClear(null, { forceAll: true });
 });
