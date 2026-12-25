@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// `swarm-repo` v1.7.1 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot CLI & MCP server.
+// `swarm-repo` v1.7.2 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot CLI & MCP server.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,7 +8,7 @@ import { initRepository } from '../src/init.mjs';
 import { startMcpStdioServer } from '../src/mcp.mjs';
 import { runNanobotWaves, runShardedMap } from '../src/runner.mjs';
 
-const HELP_TEXT = `swarm-repo v1.7.1 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot engine
+const HELP_TEXT = `swarm-repo v1.7.2 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot engine
 
 Commands:
   swarm-repo doctor [repo] [--smoke] [--project NAME] [--test-timeout SEC] [--owner NAME] [--json]
@@ -57,11 +57,11 @@ Commands:
   swarm-repo impact <repo> [overlay.json] [--tx ID]
       Selects only test suites transitively importing touched modules for sub-second repair loops.
 
-  swarm-repo verify <repo> [overlay.json] [--tx ID] [--selective] [--verify-urls] [--project NAME] [--test-timeout SEC]
-      Runs parallel tests (+ optional HTTP dead-link checks) in a virtual workspace hardlink staging tree.
+  swarm-repo verify <repo> [overlay.json] [--tx ID] [--selective] [--verify-urls] [--stage-build] [--no-stage-build] [--include-dist] [--project NAME] [--test-timeout SEC]
+      Runs parallel tests (+ optional staged build, dist/ copy-seeding, and HTTP dead-link checks) in a virtual workspace hardlink staging tree.
 
-  swarm-repo apply <repo> [overlay.json] [--tx ID] [--owner NAME] [--shared-tx] [--selective] [--verify-urls] [--project NAME] [--test-timeout SEC] [--expected-version N] [--allow-dirty] [--allow-stale]
-      Verifies tests (+ optional URL liveness) in copy-on-write staging and commits via a crash-atomic WAL.
+  swarm-repo apply <repo> [overlay.json] [--tx ID] [--owner NAME] [--shared-tx] [--selective] [--verify-urls] [--stage-build] [--no-stage-build] [--include-dist] [--project NAME] [--test-timeout SEC] [--expected-version N] [--allow-dirty] [--allow-stale]
+      Verifies tests (+ optional staged build, dist/ copy-seeding, and URL liveness) in copy-on-write staging and commits via a crash-atomic WAL.
 
   swarm-repo undo [repo] [journal_id] [--force]
       Restores the working tree from the latest COMMITTED WAL receipt (refusing to clobber post-commit edits unless --force).
@@ -95,6 +95,9 @@ function parseFlags(argv) {
     'force',
     'smoke',
     'verify-urls',
+    'stage-build',
+    'no-stage-build',
+    'include-dist',
     'search',
     'raw-expr',
     'as-const',
@@ -385,6 +388,8 @@ async function main() {
 
   const cliTimeoutMs = parseCliTimeoutFlag(flags);
   const cliProjects = normalizeProjectList(flags.projects);
+  const cliStageBuild = flags['no-stage-build'] ? false : flags['stage-build'] !== undefined ? flags['stage-build'] : null;
+  const cliIncludeDist = flags['include-dist'] !== undefined ? flags['include-dist'] : null;
 
   if (cmd === 'doctor') {
     const repo = path.resolve(pos[0] || flags.repo || process.cwd());
@@ -394,6 +399,8 @@ async function main() {
       timeoutMs: cliTimeoutMs,
       projects: cliProjects,
       viewerOwner: cliOwner,
+      ...(cliStageBuild !== null ? { stageBuild: cliStageBuild } : {}),
+      ...(cliIncludeDist !== null ? { includeDist: cliIncludeDist } : {}),
     });
     if (flags.json) {
       process.stdout.write(JSON.stringify(rep, null, 2) + '\n');
@@ -600,6 +607,8 @@ async function main() {
       verifyUrls: Boolean(flags['verify-urls']),
       timeoutMs: cliTimeoutMs,
       projects: cliProjects,
+      stageBuild: cliStageBuild,
+      includeDist: cliIncludeDist,
     });
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
     process.exit(res.ok ? 0 : 1);
@@ -614,6 +623,8 @@ async function main() {
       verifyUrls: Boolean(flags['verify-urls']),
       timeoutMs: cliTimeoutMs,
       projects: cliProjects,
+      stageBuild: cliStageBuild,
+      includeDist: cliIncludeDist,
       allowDirty: Boolean(flags['allow-dirty']),
       allowStale: Boolean(flags['allow-stale']),
       owner: cliOwner,

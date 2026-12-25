@@ -1,6 +1,7 @@
-// Pure-Node zero-worktree TypeScript, JavaScript/JSX (Vite, Next.js & Vanilla ESM), and Python repository engine (`swarm-repo` v1.7.1).
+// Pure-Node zero-worktree TypeScript, JavaScript/JSX (Vite, Next.js & Vanilla ESM), and Python repository engine (`swarm-repo` v1.7.2).
 // Provides 1-hop AST `.d.ts` / Python signature neighborhood slicing, compiler blast-radius discovery,
-// Vitest / Jest / `node:test` / `pytest` / `unittest` auto-detected hardlink copy-on-write staging,
+// Vitest / Jest / `node:test` / custom `scripts.test` / `pytest` / `unittest` auto-detected FICLONE copy-on-write staging
+// (with `fs.cpSync` build-output copy-seeding, framework generated tsconfig/.d.ts seeding, and pre-test stage builds),
 // `tx_id` RAM sessions + Air-Traffic Control Tower claims + lock-free sub-file keyed shards (`txShard`),
 // opt-in URL liveness verification, single-pass failure attribution, serializable promotion, and `doctor` preflight diagnostics.
 import { spawnSync } from 'node:child_process';
@@ -114,10 +115,94 @@ function stripAnsi(s) {
 
 function linkOrCopyFile(src, dst) {
   try {
-    fs.linkSync(src, dst);
+    fs.copyFileSync(src, dst, fs.constants.COPYFILE_FICLONE);
   } catch {
     fs.copyFileSync(src, dst);
   }
+}
+
+const FRAMEWORK_GENERATED_SINGLE_FILES = [
+  '.svelte-kit/tsconfig.json',
+  '.svelte-kit/ambient.d.ts',
+  '.svelte-kit/non-ambient.d.ts',
+  '.nuxt/tsconfig.json',
+  '.nuxt/tsconfig.server.json',
+  '.nuxt/tsconfig.shared.json',
+  '.nuxt/tsconfig.app.json',
+  '.nuxt/nuxt.d.ts',
+  '.astro/tsconfig.json',
+  '.astro/types.d.ts',
+  '.astro/env.d.ts',
+  '.astro/content.d.ts',
+];
+
+const FRAMEWORK_GENERATED_TYPE_DIRS = ['.svelte-kit/types', '.nuxt/types', '.next/types'];
+const MAX_FRAMEWORK_TYPE_FILES = 250;
+const MAX_FRAMEWORK_TYPE_DEPTH = 5;
+const MAX_FRAMEWORK_TYPE_FILE_BYTES = 256 * 1024;
+
+export function seedFrameworkGeneratedConfigs(repoRoot, stageDir) {
+  if (!repoRoot || !stageDir) return 0;
+  let totalCopied = 0;
+
+  for (const rel of FRAMEWORK_GENERATED_SINGLE_FILES) {
+    const src = path.join(repoRoot, rel);
+    try {
+      if (!fs.existsSync(src)) continue;
+      const st = fs.lstatSync(src);
+      if (!st.isFile()) continue;
+      const dst = path.join(stageDir, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      linkOrCopyFile(src, dst);
+      totalCopied += 1;
+    } catch {}
+  }
+
+  let typeFilesCopied = 0;
+  const walkTypeDir = (srcDir, dstDir, depth) => {
+    if (depth > MAX_FRAMEWORK_TYPE_DEPTH || typeFilesCopied >= MAX_FRAMEWORK_TYPE_FILES) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(srcDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (typeFilesCopied >= MAX_FRAMEWORK_TYPE_FILES) break;
+      const s = path.join(srcDir, entry.name);
+      const d = path.join(dstDir, entry.name);
+      if (entry.isDirectory()) {
+        if (depth < MAX_FRAMEWORK_TYPE_DEPTH) {
+          walkTypeDir(s, d, depth + 1);
+        }
+      } else if (
+        entry.isFile() &&
+        (entry.name.endsWith('.d.ts') || entry.name.endsWith('.ts') || entry.name.endsWith('.json'))
+      ) {
+        try {
+          const st = fs.statSync(s);
+          if (st.size < MAX_FRAMEWORK_TYPE_FILE_BYTES) {
+            fs.mkdirSync(dstDir, { recursive: true });
+            linkOrCopyFile(s, d);
+            typeFilesCopied += 1;
+            totalCopied += 1;
+          }
+        } catch {}
+      }
+    }
+  };
+
+  for (const relDir of FRAMEWORK_GENERATED_TYPE_DIRS) {
+    if (typeFilesCopied >= MAX_FRAMEWORK_TYPE_FILES) break;
+    const srcDir = path.join(repoRoot, relDir);
+    try {
+      if (fs.existsSync(srcDir) && fs.lstatSync(srcDir).isDirectory()) {
+        walkTypeDir(srcDir, path.join(stageDir, relDir), 0);
+      }
+    } catch {}
+  }
+
+  return totalCopied;
 }
 
 function copyTreeHardlink(srcDir, dstDir) {
@@ -207,6 +292,205 @@ export function loadRepoSwarmConfig(repoRoot) {
 function tokenizeShellArgs(cmdStr) {
   const matches = String(cmdStr || '').match(/(?:"[^"]*"|'[^']*'|[^\s"']+)+/g) || [];
   return matches.map((t) => t.replace(/^(['"])(.*)\1$/, '$2'));
+}
+
+function isBinaryOnPath(binName, envPath = null) {
+  const rawPath = envPath !== null ? envPath : process.env.PATH || process.env.Path || '';
+  if (!rawPath) return false;
+  const exts = process.platform === 'win32' ? ['.cmd', '.exe', '.bat', ''] : [''];
+  for (const dir of String(rawPath).split(path.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const cand = path.join(dir, binName + ext);
+      try {
+        if (!fs.existsSync(cand) || !fs.statSync(cand).isFile()) continue;
+        if (process.platform !== 'win32') {
+          fs.accessSync(cand, fs.constants.X_OK);
+        }
+        return true;
+      } catch {}
+    }
+  }
+  return false;
+}
+
+export function detectPackageManager(repoRoot, enclosingRoot = null) {
+  const roots = [];
+  if (repoRoot) {
+    const absRepo = path.resolve(repoRoot);
+    roots.push(absRepo);
+    const enc = enclosingRoot ? path.resolve(enclosingRoot) : findEnclosingWorkspaceRoot(absRepo);
+    if (enc && enc !== absRepo) {
+      if (absRepo.startsWith(enc + path.sep)) {
+        let cur = path.dirname(absRepo);
+        while (cur && cur.length >= enc.length) {
+          if (!roots.includes(cur)) roots.push(cur);
+          if (cur === enc) break;
+          const parent = path.dirname(cur);
+          if (parent === cur) break;
+          cur = parent;
+        }
+      } else if (!roots.includes(enc)) {
+        roots.push(enc);
+      }
+    }
+  } else if (enclosingRoot) {
+    roots.push(path.resolve(enclosingRoot));
+  }
+
+  for (const dir of roots) {
+    if (fs.existsSync(path.join(dir, 'pnpm-lock.yaml')) && isBinaryOnPath('pnpm')) return 'pnpm';
+    if (
+      (fs.existsSync(path.join(dir, 'bun.lock')) || fs.existsSync(path.join(dir, 'bun.lockb'))) &&
+      isBinaryOnPath('bun')
+    ) {
+      return 'bun';
+    }
+    if (fs.existsSync(path.join(dir, 'yarn.lock')) && isBinaryOnPath('yarn')) return 'yarn';
+    if (fs.existsSync(path.join(dir, 'package-lock.json'))) return 'npm';
+  }
+  return 'npm';
+}
+
+function stripCodeComments(code) {
+  return String(code || '').replace(
+    /("(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|`(?:\\[\s\S]|[^`\\])*`)|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g,
+    (match, strLit) => (strLit ? strLit : match.includes('\n') ? '\n' : ' ')
+  );
+}
+
+const DIST_REF_RE = /(?:['"`])(?:\.\.?\/)*dist(?:\/|['"`])|\b(?:join|resolve)\s*\([^)\n]*['"`]dist['"`]/;
+const BUILD_REF_RE = /(?:['"`])(?:\.\.?\/)+build(?:\/|['"`])|\bpath\.(?:join|resolve)\s*\([^)\n]*['"`]build['"`]/;
+const OUT_REF_RE = /(?:['"`])(?:\.\.?\/)+out(?:\/|['"`])|\bpath\.(?:join|resolve)\s*\([^)\n]*['"`]out['"`]/;
+
+const TEST_HELPER_DIR_RE =
+  /(?:^|\/)(?:tests?|__tests__|__mocks__|specs?|e2e|harness|fixtures?|helpers?|support|testing|test[-_]?utils?)\//i;
+const TEST_HELPER_BASE_RE =
+  /(?:helper|fixture|mock|harness|support|conftest|test[-_]?util|test[-_]?setup|setup[-_]?test)/i;
+
+function isLocalTestHelperPath(relPath) {
+  const posix = toPosix(String(relPath || '')).replace(/^\.\//, '');
+  if (!posix || posix.startsWith('..') || posix.startsWith('/')) return false;
+  if (posix === 'node_modules' || posix.startsWith('node_modules/') || posix.includes('/node_modules/')) {
+    return false;
+  }
+  if (isTestPath(posix)) return true;
+  if (TEST_HELPER_DIR_RE.test(posix)) return true;
+  const base = path.posix.basename(posix);
+  return TEST_HELPER_BASE_RE.test(base);
+}
+
+export function detectReferencedBuildDirs(stageDir, testRelPaths = [], extractImportsFn = null) {
+  if (!stageDir || !Array.isArray(testRelPaths) || testRelPaths.length === 0) return [];
+  const matched = new Set();
+  const inspected = new Set();
+
+  const inspectUncommented = (uncommented) => {
+    if (DIST_REF_RE.test(uncommented)) matched.add('dist');
+    if (BUILD_REF_RE.test(uncommented)) matched.add('build');
+    if (OUT_REF_RE.test(uncommented)) matched.add('out');
+  };
+
+  const readStageRel = (relPath) => {
+    const cleanRel = toPosix(String(relPath || '')).replace(/^\.\//, '');
+    if (!cleanRel || cleanRel.startsWith('..') || path.isAbsolute(cleanRel)) return null;
+    const abs = path.join(stageDir, cleanRel);
+    try {
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return null;
+      return fs.readFileSync(abs, 'utf8');
+    } catch {
+      return null;
+    }
+  };
+
+  const helperQueue = [];
+  for (const rawRel of testRelPaths) {
+    const cleanRel = toPosix(String(rawRel || '')).replace(/^\.\//, '');
+    if (!cleanRel || inspected.has(cleanRel)) continue;
+    inspected.add(cleanRel);
+    const src = readStageRel(cleanRel);
+    if (src === null) continue;
+    const uncommented = stripCodeComments(src);
+    inspectUncommented(uncommented);
+    if (typeof extractImportsFn === 'function') {
+      let imps = [];
+      try {
+        imps = extractImportsFn(cleanRel, uncommented) || [];
+      } catch {}
+      for (const dep of imps) {
+        const cleanDep = toPosix(String(dep || '')).replace(/^\.\//, '');
+        if (cleanDep && !inspected.has(cleanDep) && isLocalTestHelperPath(cleanDep)) {
+          helperQueue.push(cleanDep);
+        }
+      }
+    }
+  }
+
+  for (const helperRel of helperQueue) {
+    if (inspected.has(helperRel)) continue;
+    inspected.add(helperRel);
+    const src = readStageRel(helperRel);
+    if (src === null) continue;
+    inspectUncommented(stripCodeComments(src));
+  }
+
+  return Array.from(matched).sort();
+}
+
+export function normalizeBuildDirList(includeDist, repoRoot = null) {
+  if (!includeDist) return [];
+  if (
+    includeDist === true ||
+    (typeof includeDist === 'string' && includeDist.trim().toLowerCase() === 'true')
+  ) {
+    const existing = repoRoot
+      ? ['dist', 'build', 'out'].filter((d) => fs.existsSync(path.join(repoRoot, d)))
+      : [];
+    return existing.length > 0 ? existing : ['dist'];
+  }
+  if (
+    typeof includeDist === 'string' &&
+    ['false', '0', 'no', 'off'].includes(includeDist.trim().toLowerCase())
+  ) {
+    return [];
+  }
+  const items = Array.isArray(includeDist) ? includeDist : [includeDist];
+  const out = [];
+  for (const item of items) {
+    if (item === null || item === undefined || typeof item === 'boolean') continue;
+    for (const part of String(item).split(',')) {
+      const trimmed = toPosix(part.trim());
+      if (!trimmed || trimmed.startsWith('/') || /^[A-Za-z]:/.test(trimmed)) continue;
+      const d = trimmed.replace(/^\.\//, '').replace(/\/+$/, '');
+      if (
+        !d ||
+        d === '.' ||
+        d.startsWith('/') ||
+        d.includes('..') ||
+        d.includes('\0') ||
+        d === '.git' ||
+        d.startsWith('.git/') ||
+        d === 'node_modules' ||
+        d.startsWith('node_modules/')
+      ) {
+        continue;
+      }
+      if (!out.includes(d)) out.push(d);
+    }
+  }
+  return out;
+}
+
+function normalizeStageBuildOption(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'boolean') return raw;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'false' || lower === '0' || lower === 'no' || lower === 'off') return false;
+  if (lower === 'true' || lower === '1') return true;
+  if (lower === 'auto') return null;
+  return trimmed;
 }
 
 export function extractVitestScriptConfig(pkg) {
@@ -569,7 +853,7 @@ function isCleanWalHeadOnDisk(repoRoot, relFile) {
       const entry = (doc.entries || []).find((e) => e && e.rel === relFile);
       if (!entry) continue;
       if (entry.action !== 'write' || !entry.next_sha256) return false;
-      const curSha = crypto.createHash('sha256').update(fs.readFileSync(absFile, 'utf8'), 'utf8').digest('hex');
+      const curSha = crypto.createHash('sha256').update(fs.readFileSync(absFile)).digest('hex');
       return curSha === entry.next_sha256;
     }
   } catch {}
@@ -904,7 +1188,8 @@ export class RepoEngine {
     }
 
     let pkg = {};
-    const pkgPath = path.join(this.repo, 'package.json');
+    const targetPkgPath = targetRoot ? path.join(targetRoot, 'package.json') : null;
+    const pkgPath = targetPkgPath && fs.existsSync(targetPkgPath) ? targetPkgPath : path.join(this.repo, 'package.json');
     if (fs.existsSync(pkgPath)) {
       try {
         pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
@@ -949,12 +1234,21 @@ export class RepoEngine {
 
     const vitestBin = findBin('vitest');
     const jestBin = findBin('jest');
+    const testScript = String(pkg?.scripts?.test || '').trim();
 
     if (explicit === 'vitest' && vitestBin) return buildVitestRunner(vitestBin);
     if (explicit === 'jest' && jestBin) return { kind: 'jest', bin: jestBin, projects: [], extraArgs: cfgExtraArgs };
     if (explicit === 'node') return { kind: 'node', bin: process.execPath, projects: [], extraArgs: cfgExtraArgs };
+    if (explicit === 'script') {
+      return {
+        kind: 'script',
+        bin: detectPackageManager(this.repo, findEnclosingWorkspaceRoot(this.repo)),
+        script: testScript,
+        projects: [],
+        extraArgs: cfgExtraArgs,
+      };
+    }
 
-    const testScript = String(pkg?.scripts?.test || '');
     const allDeps = { ...(pkg?.dependencies || {}), ...(pkg?.devDependencies || {}) };
     const hasVitestCfg = ['vitest.config.ts', 'vitest.config.mts', 'vitest.config.js', 'vitest.config.mjs'].some((f) =>
       fs.existsSync(path.join(this.repo, f))
@@ -968,6 +1262,19 @@ export class RepoEngine {
     }
     if (jestBin && (hasJestCfg || /\bjest\b/.test(testScript) || ('jest' in allDeps && !/\bnode\s+--test\b/.test(testScript)))) {
       return { kind: 'jest', bin: jestBin, projects: [], extraArgs: cfgExtraArgs };
+    }
+    if (
+      testScript &&
+      !/no test specified/i.test(testScript) &&
+      !/\bvitest\b|\bjest\b|\bnode\b[^\n&|;]*\s--test\b/.test(testScript)
+    ) {
+      return {
+        kind: 'script',
+        bin: detectPackageManager(this.repo, findEnclosingWorkspaceRoot(this.repo)),
+        script: testScript,
+        projects: [],
+        extraArgs: cfgExtraArgs,
+      };
     }
     return { kind: 'node', bin: process.execPath, projects: [], extraArgs: cfgExtraArgs };
   }
@@ -1638,6 +1945,68 @@ export class RepoEngine {
       };
     }
 
+    if (runner.kind === 'script') {
+      const trimmedScript = String(runner.script || '').trim();
+      const binDir = path.join(stageDir, 'node_modules', '.bin');
+      const curPath = childEnv.PATH || childEnv.Path || '';
+      const envWithBin = {
+        ...childEnv,
+        NO_COLOR: '1',
+        PATH: curPath ? `${binDir}${path.delimiter}${curPath}` : binDir,
+      };
+
+      let r;
+      if (!/[&|;><$`\r\n]/.test(trimmedScript) && /^node\s+([^\s&|;><$`]+)(.*)$/.test(trimmedScript)) {
+        const scriptTokens = tokenizeShellArgs(trimmedScript);
+        r = spawnSync(
+          process.execPath,
+          [...(loaderArgs || []), ...scriptTokens.slice(1), ...extraArgs],
+          {
+            cwd: stageDir,
+            env: childEnv,
+            encoding: 'utf8',
+            timeout: timeoutMs,
+            maxBuffer: MAX_RUNNER_BUFFER_BYTES,
+          }
+        );
+      } else {
+        const pm = runner.bin || detectPackageManager(this.repo, findEnclosingWorkspaceRoot(this.repo));
+        const pmArgs = ['run', ...(pm === 'npm' ? ['--silent'] : []), 'test'];
+        if (extraArgs.length > 0) {
+          pmArgs.push('--', ...extraArgs);
+        }
+        r = spawnSync(pm, pmArgs, {
+          cwd: stageDir,
+          env: envWithBin,
+          encoding: 'utf8',
+          timeout: timeoutMs,
+          maxBuffer: MAX_RUNNER_BUFFER_BYTES,
+          ...(process.platform === 'win32' ? { shell: true } : {}),
+        });
+      }
+
+      const { timedOut, suffix } = this._formatRunnerErrorSuffix(runner.kind, r, timeoutMs);
+      const out = stripAnsi(`${r.stdout || ''}\n${r.stderr || ''}${suffix}`);
+      const status = timedOut ? (r.status || 124) : (r.error ? (r.status || 1) : r.status);
+      const mPass =
+        out.match(/^# pass (\d+)/m) ||
+        out.match(/\b(\d+)\s+passing\b/i) ||
+        out.match(/\b(\d+)\s+passed\b/i);
+      const mFail =
+        out.match(/^# fail (\d+)/m) ||
+        out.match(/\b(\d+)\s+failing\b/i) ||
+        out.match(/\b(\d+)\s+failed\b/i);
+      const parsedPass = mPass ? Number(mPass[1]) : status === 0 ? 1 : 0;
+      const parsedFail = mFail ? Number(mFail[1]) : status !== 0 ? 1 : 0;
+      return {
+        status,
+        out,
+        passed: status === 0 ? Math.max(1, parsedPass) : parsedPass,
+        failed: timedOut || status !== 0 ? Math.max(1, parsedFail) : 0,
+        timedOut,
+      };
+    }
+
     const perTestTimeout = Math.min(Math.max(30_000, Math.floor(timeoutMs / 2)), 120_000);
     const r = spawnSync(
       process.execPath,
@@ -1673,6 +2042,54 @@ export class RepoEngine {
     };
   }
 
+  _runStageScript(scriptBody, scriptLabel, stageDir, childEnv, loaderArgs, timeoutMs) {
+    const tScript0 = performance.now();
+    const trimmed = String(scriptBody || '').trim();
+    const binDir = path.join(stageDir, 'node_modules', '.bin');
+    const curPath = childEnv.PATH || childEnv.Path || '';
+    const envCopy = {
+      ...childEnv,
+      PATH: curPath ? `${binDir}${path.delimiter}${curPath}` : binDir,
+    };
+
+    let r;
+    if (!/[&|;><$`\r\n]/.test(trimmed) && /^node\s+([^\s&|;><$`]+)(.*)$/.test(trimmed)) {
+      const toks = tokenizeShellArgs(trimmed);
+      const scriptArgs = toks.slice(1);
+      r = spawnSync(process.execPath, [...(loaderArgs || []), ...scriptArgs], {
+        cwd: stageDir,
+        env: childEnv,
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: MAX_RUNNER_BUFFER_BYTES,
+      });
+    } else {
+      const pm = detectPackageManager(this.repo, findEnclosingWorkspaceRoot(this.repo));
+      const pmArgs = ['run', ...(pm === 'npm' ? ['--silent'] : []), scriptLabel];
+      r = spawnSync(pm, pmArgs, {
+        cwd: stageDir,
+        env: envCopy,
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: MAX_RUNNER_BUFFER_BYTES,
+        ...(process.platform === 'win32' ? { shell: true } : {}),
+      });
+    }
+
+    const timedOut = Boolean(
+      r.error && (r.error.code === 'ETIMEDOUT' || /ETIMEDOUT/i.test(String(r.error.message || '')))
+    );
+    const errNote = r.error && !r.stdout && !r.stderr ? String(r.error.message || r.error) : '';
+    return {
+      script: scriptLabel,
+      ok: !r.error && r.status === 0,
+      status: r.status ?? 1,
+      timedOut,
+      out: stripAnsi(`${r.stdout || ''}\n${r.stderr || ''}${errNote ? '\n' + errNote : ''}`).trim(),
+      elapsed_ms: Math.round(performance.now() - tScript0),
+    };
+  }
+
   async verifyInStaging(
     overlay = {},
     {
@@ -1684,6 +2101,8 @@ export class RepoEngine {
       verifyUrls = false,
       urlTimeoutMs = 8_000,
       allowEnvFiles = false,
+      stageBuild = null,
+      includeDist = null,
     } = {}
   ) {
     const t0 = performance.now();
@@ -1793,6 +2212,7 @@ export class RepoEngine {
         else if (st.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(srcP), dstP);
         else if (st.isFile()) linkOrCopyFile(srcP, dstP);
       }
+      seedFrameworkGeneratedConfigs(this.repo, stageDir);
 
       if (stack.adapter === 'python') {
         for (const venvDir of ['.venv', 'venv']) {
@@ -1875,6 +2295,10 @@ export class RepoEngine {
       const runner = this.detectTestRunner(stageDir, { projects });
       const effectiveTimeoutMs = this.resolveTestTimeoutMs(runner.kind, timeoutMs);
 
+      if (chosenTests.length === 0 && runner.kind === 'script') {
+        chosenTests = ['(package.json:scripts.test)'];
+      }
+
       if (chosenTests.length === 0) {
         return {
           ok: true,
@@ -1898,22 +2322,29 @@ export class RepoEngine {
       const childEnv = { ...process.env };
       delete childEnv.NODE_TEST_CONTEXT;
       childEnv.SWARM_STAGE_ROOT = stageDir;
+      childEnv.SWARM_REPO_STAGING = '1';
       try {
         childEnv.SWARM_TS_LIB_PATH = resolveTsLib(this.repo);
       } catch {}
 
       const isPythonRunner = runner.kind === 'pytest' || runner.kind === 'unittest';
       let loaderArgs = [];
+      let dirsToSeed = [];
+      let seededDirs = [];
+      let stageBuildMeta = null;
       if (!isPythonRunner) {
         const tsCfg = this._loadRepoTsConfig();
+        const scriptBodyForLoader = runner.kind === 'script' ? String(runner.script || '') : '';
         const needsNativeTsFallback =
           (!Boolean(process.features?.typescript) || childEnv.SWARM_NO_NATIVE_TS === '1') &&
           (chosenTests.some((f) => /\.(ts|mts|cts)$/.test(f)) ||
+            /\.(ts|mts|cts)\b/.test(scriptBodyForLoader) ||
             Object.keys(overlay || {}).some((f) => /\.(ts|mts|cts)$/.test(f)) ||
             !tsCfg.synthesizedJs);
         const useTsLoader =
-          runner.kind === 'node' &&
+          (runner.kind === 'node' || runner.kind === 'script') &&
           (chosenTests.some((f) => /\.(ts|tsx|mts|cts|jsx)$/.test(f)) ||
+            /\.(ts|tsx|mts|cts|jsx)\b/.test(scriptBodyForLoader) ||
             Object.keys(overlay || {}).some((f) => /\.(ts|tsx|mts|cts|jsx)$/.test(f)) ||
             tsCfg.synthesizedJs ||
             tsCfg.rules.length > 0 ||
@@ -1926,6 +2357,235 @@ export class RepoEngine {
         loaderArgs = useTsLoader
           ? [...(useAsyncRegister ? ['--no-warnings'] : []), '--import', TS_LOADER_URL]
           : [];
+
+        const repoCfg = loadRepoSwarmConfig(this.repo);
+        let pkg = {};
+        const stagePkgPath = path.join(stageDir, 'package.json');
+        if (fs.existsSync(stagePkgPath)) {
+          try {
+            pkg = JSON.parse(fs.readFileSync(stagePkgPath, 'utf8'));
+          } catch {}
+        }
+
+        const scriptEntryPaths = [];
+        if (runner.kind === 'script' && runner.script) {
+          for (const tok of tokenizeShellArgs(runner.script)) {
+            const cleanTok = toPosix(String(tok || '')).replace(/^\.\//, '');
+            if (
+              cleanTok &&
+              !cleanTok.startsWith('-') &&
+              !cleanTok.startsWith('..') &&
+              !path.isAbsolute(cleanTok) &&
+              /\.(?:m?js|cjs|m?ts|cts|tsx|jsx)$/i.test(cleanTok) &&
+              fs.existsSync(path.join(stageDir, cleanTok))
+            ) {
+              scriptEntryPaths.push(cleanTok);
+            }
+          }
+        }
+        const detectTargets = scriptEntryPaths.length > 0 ? [...chosenTests, ...scriptEntryPaths] : chosenTests;
+        const autoBuildDirs = detectReferencedBuildDirs(stageDir, detectTargets, (rel, txt) =>
+          this.extractRepoImports(rel, txt, cleanOverlay)
+        );
+        const cfgIncludeDist =
+          includeDist !== null && includeDist !== undefined
+            ? includeDist
+            : process.env.SWARM_REPO_INCLUDE_DIST ?? repoCfg.includeDist ?? null;
+        const explicitDirs = normalizeBuildDirList(cfgIncludeDist, this.repo);
+        dirsToSeed = Array.from(new Set([...autoBuildDirs, ...explicitDirs]));
+
+        // Always copy-seed build output folders via fs.cpSync (0 shared hardlink inodes!) so in-place O_TRUNC writes
+        // inside stageDir can never mutate the real working tree's dist/, build/, or out/ artifacts.
+        for (const d of dirsToSeed) {
+          const srcOut = path.join(this.repo, d);
+          const dstOut = path.join(stageDir, d);
+          if (!fs.existsSync(srcOut)) continue;
+          if (fs.existsSync(dstOut)) {
+            fs.rmSync(dstOut, { recursive: true, force: true });
+          }
+          fs.cpSync(srcOut, dstOut, { recursive: true });
+          seededDirs.push(d);
+          const dPrefix = `${d}/`;
+          for (const [ovRel, ovContent] of Object.entries(cleanOverlay)) {
+            if (ovRel === d || ovRel.startsWith(dPrefix)) {
+              const ovTarget = path.join(stageDir, ovRel);
+              if (ovContent === null) {
+                fs.rmSync(ovTarget, { recursive: true, force: true });
+              } else {
+                fs.mkdirSync(path.dirname(ovTarget), { recursive: true });
+                fs.writeFileSync(ovTarget, String(ovContent), 'utf8');
+              }
+            }
+          }
+        }
+
+        const rawStageBuild =
+          stageBuild !== null && stageBuild !== undefined
+            ? stageBuild
+            : process.env.SWARM_REPO_STAGE_BUILD ?? repoCfg.stageBuild ?? null;
+        const effectiveStageBuild = normalizeStageBuildOption(rawStageBuild);
+        const hasNonTestOverlayChanges = Object.keys(cleanOverlay).some((f) => !isTestPath(f));
+        const missingReferencedOutDir = dirsToSeed.some((d) => !fs.existsSync(path.join(stageDir, d)));
+        const pretestBody = typeof pkg?.scripts?.pretest === 'string' ? pkg.scripts.pretest.trim() : '';
+        const buildBody = typeof pkg?.scripts?.build === 'string' ? pkg.scripts.build.trim() : '';
+        const buildTimeoutMs =
+          timeoutMs !== null && timeoutMs !== undefined
+            ? effectiveTimeoutMs
+            : parseDurationMs(repoCfg.stageBuildTimeoutMs) || effectiveTimeoutMs;
+
+        if (effectiveStageBuild !== false) {
+          const stageScriptsToRun = [];
+          if (typeof effectiveStageBuild === 'string' && effectiveStageBuild.trim()) {
+            const customCmd = effectiveStageBuild.trim();
+            if (typeof pkg?.scripts?.[customCmd] === 'string' && pkg.scripts[customCmd].trim()) {
+              stageScriptsToRun.push({
+                kind: 'pkg_script',
+                label: customCmd,
+                body: pkg.scripts[customCmd].trim(),
+              });
+            } else {
+              stageScriptsToRun.push({
+                kind: 'shell_cmd',
+                label: customCmd,
+                body: customCmd,
+              });
+            }
+          } else {
+            if (pretestBody) {
+              stageScriptsToRun.push({ kind: 'pkg_script', label: 'pretest', body: pretestBody });
+            }
+            const pretestInvokesBuild =
+              Boolean(pretestBody) &&
+              (pretestBody === buildBody ||
+                /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?:\s|$|&&|;|\|)/.test(pretestBody));
+            if (
+              buildBody &&
+              !pretestInvokesBuild &&
+              (effectiveStageBuild === true ||
+                (dirsToSeed.length > 0 && (hasNonTestOverlayChanges || missingReferencedOutDir)))
+            ) {
+              stageScriptsToRun.push({ kind: 'pkg_script', label: 'build', body: buildBody });
+            }
+          }
+
+          if (stageScriptsToRun.length > 0) {
+            const binDir = path.join(stageDir, 'node_modules', '.bin');
+            const curPath = childEnv.PATH || childEnv.Path || '';
+            const envWithBin = {
+              ...childEnv,
+              PATH: curPath ? `${binDir}${path.delimiter}${curPath}` : binDir,
+            };
+            const ranScriptNames = [];
+            const ranSteps = [];
+            let totalBuildElapsedMs = 0;
+
+            for (const step of stageScriptsToRun) {
+              let bRes;
+              if (step.kind === 'pkg_script') {
+                bRes = this._runStageScript(
+                  step.body,
+                  step.label,
+                  stageDir,
+                  childEnv,
+                  loaderArgs,
+                  buildTimeoutMs
+                );
+              } else {
+                const tCmd0 = performance.now();
+                const r = spawnSync(step.body, {
+                  cwd: stageDir,
+                  env: envWithBin,
+                  shell: true,
+                  encoding: 'utf8',
+                  timeout: buildTimeoutMs,
+                  maxBuffer: MAX_RUNNER_BUFFER_BYTES,
+                });
+                const timedOut = Boolean(
+                  r.error && (r.error.code === 'ETIMEDOUT' || /ETIMEDOUT/i.test(String(r.error.message || '')))
+                );
+                const errNote = r.error && !r.stdout && !r.stderr ? String(r.error.message || r.error) : '';
+                bRes = {
+                  script: step.label,
+                  ok: !r.error && r.status === 0,
+                  status: r.status ?? 1,
+                  timedOut,
+                  out: stripAnsi(`${r.stdout || ''}\n${r.stderr || ''}${errNote ? '\n' + errNote : ''}`).trim(),
+                  elapsed_ms: Math.round(performance.now() - tCmd0),
+                };
+              }
+
+              ranScriptNames.push(bRes.script);
+              totalBuildElapsedMs += bRes.elapsed_ms;
+              ranSteps.push({
+                script: bRes.script,
+                ok: bRes.ok,
+                status: bRes.status,
+                timed_out: bRes.timedOut,
+                elapsed_ms: bRes.elapsed_ms,
+              });
+              stageBuildMeta = {
+                ok: bRes.ok,
+                ran: true,
+                script: bRes.script,
+                scripts: [...ranScriptNames],
+                steps: [...ranSteps],
+                seeded_dirs: seededDirs,
+                referenced_dirs: dirsToSeed,
+                elapsed_ms: totalBuildElapsedMs,
+                ...(bRes.ok
+                  ? {}
+                  : { failed_script: bRes.script, status: bRes.status, timed_out: bRes.timedOut }),
+              };
+
+              if (!bRes.ok) {
+                const elapsedS = Math.round(performance.now() - t0) / 1000;
+                recordRepoEvent(this.repo, 'staging.verified', {
+                  ok: false,
+                  error_code: SWARM_ERROR_CODES.TESTS_FAILED,
+                  stage: 'stage_build',
+                  script: bRes.script,
+                  runner: runner.kind,
+                  projects: runner.projects || [],
+                  timed_out: bRes.timedOut,
+                  timeout_ms: effectiveTimeoutMs,
+                  elapsed_s: elapsedS,
+                });
+                return {
+                  ok: false,
+                  error_code: SWARM_ERROR_CODES.TESTS_FAILED,
+                  stage: 'stage_build',
+                  test_runner: runner.kind,
+                  test_projects: runner.projects || [],
+                  timed_out: bRes.timedOut,
+                  timeout_ms: effectiveTimeoutMs,
+                  elapsed_s: elapsedS,
+                  overlay_errors: [],
+                  downstream_errors: [],
+                  test_passed: 0,
+                  test_failed: 1,
+                  tests_selected: chosenTests.length,
+                  tests_total_files: allStageTests.length,
+                  verified_test_files: [],
+                  stage_build: stageBuildMeta,
+                  error: `Stage build ('${bRes.script}') failed before tests could run: ${bRes.out.slice(-600)}`,
+                  attributed_failures: [
+                    {
+                      test_file: `(stage-build:${bRes.script})`,
+                      timed_out: bRes.timedOut,
+                      is_new_test: false,
+                      is_modified_test: false,
+                      suspect_src_files: Object.keys(cleanOverlay).filter(
+                        (f) => cleanOverlay[f] !== null && !isTestPath(f)
+                      ),
+                      direct_imports: [],
+                      error: bRes.out.slice(-2500),
+                    },
+                  ],
+                };
+              }
+            }
+          }
+        }
       }
 
       let runFullSuite = !testFiles && !selective;
@@ -1995,12 +2655,24 @@ export class RepoEngine {
           };
 
           // Fast single-pass attribution: inspect ONLY the failed test files extracted from the parallel run output!
-          const candidates = parsedFails.length > 0 ? parsedFails.slice(0, 4) : chosenTests.slice(0, 6);
+          const candidates =
+            parsedFails.length > 0
+              ? parsedFails.slice(0, 4)
+              : runner.kind === 'script'
+                ? ['(package.json:scripts.test)']
+                : chosenTests.slice(0, 6);
           const singleFileTimeoutMs = Math.min(effectiveTimeoutMs, 60_000);
+          const nonTestOverlaySuspects = Object.keys(cleanOverlay).filter(
+            (f) => cleanOverlay[f] !== null && !isTestPath(f)
+          );
 
           for (const tf of candidates) {
             let errSnip = '';
-            if (parsedFails.length === 1 && (chosenTests.length === 1 || runFullSuite)) {
+            if (
+              runner.kind === 'script' ||
+              chosenTests.length === 1 ||
+              (parsedFails.length === 1 && runFullSuite)
+            ) {
               errSnip = runRes.out.trim().slice(-2500);
             } else {
               const tr = this._execRunnerOnFiles(
@@ -2037,7 +2709,12 @@ export class RepoEngine {
               test_file: tf,
               is_new_test: (tf in cleanOverlay) && !existedOnDisk,
               is_modified_test: (tf in cleanOverlay) && existedOnDisk,
-              suspect_src_files: touchedSuspects.length > 0 ? touchedSuspects : closure.slice(0, 12),
+              suspect_src_files:
+                touchedSuspects.length > 0
+                  ? touchedSuspects
+                  : closure.length > 0
+                    ? closure.slice(0, 12)
+                    : nonTestOverlaySuspects,
               direct_imports: direct,
               error: errSnip,
             });
@@ -2077,6 +2754,9 @@ export class RepoEngine {
         tests_total_files: allStageTests.length,
         verified_test_files: ok ? chosenTests : [],
         attributed_failures: attributed,
+        ...(stageBuildMeta || dirsToSeed.length > 0
+          ? { stage_build: stageBuildMeta || { ok: true, ran: false, seeded_dirs: seededDirs } }
+          : {}),
         ...(ok && verifyUrls === true && urlCheck ? { url_verification: urlCheck } : {}),
       };
     } finally {
@@ -2152,6 +2832,8 @@ export class RepoEngine {
       allowDirty = false,
       allowStale = false,
       allowEnvFiles = false,
+      stageBuild = null,
+      includeDist = null,
       txId = null,
       expectedVersion = null,
       owner = null,
@@ -2375,10 +3057,15 @@ export class RepoEngine {
               verifyUrls: Boolean(verifyUrls) && !priorVerification.url_verification,
               urlTimeoutMs,
               allowEnvFiles,
+              stageBuild,
+              includeDist,
             });
             if (!restVer.ok) return restVer;
             baseResult = {
               ...restVer,
+              ...(priorVerification.stage_build && !restVer.stage_build
+                ? { stage_build: priorVerification.stage_build }
+                : {}),
               ...(priorVerification.url_verification ? { url_verification: priorVerification.url_verification } : {}),
               test_passed: (priorVerification.test_passed || 0) + (restVer.test_passed || 0),
               tests_selected: allExpected.length,
@@ -2395,6 +3082,8 @@ export class RepoEngine {
             verifyUrls: Boolean(verifyUrls),
             urlTimeoutMs,
             allowEnvFiles,
+            stageBuild,
+            includeDist,
           });
           if (!ver.ok) return ver;
           baseResult = ver;
@@ -2431,6 +3120,13 @@ export class RepoEngine {
           deleted_files: walRes.deleted_files,
           commit_receipt: walRes.commit_receipt,
           ...(rebasedShards.length > 0 ? { rebased_shards: rebasedShards } : {}),
+          ...(baseResult?.stage_build?.ran === true
+            ? {
+                post_apply_build_recommended: true,
+                post_apply_hint:
+                  'Stage build verified cleanly inside isolated staging; run your build command in the working tree if this repository commits or deploys prebuilt dist/ artifacts.',
+              }
+            : {}),
         };
       },
       { timeoutMs: lockBudgetMs, staleMs: lockBudgetMs, label: 'repo-promote' }
@@ -2453,7 +3149,14 @@ export class RepoEngine {
     };
   }
 
-  async doctor({ smoke = false, timeoutMs = null, projects = null, viewerOwner = null } = {}) {
+  async doctor({
+    smoke = false,
+    timeoutMs = null,
+    projects = null,
+    viewerOwner = null,
+    stageBuild = null,
+    includeDist = null,
+  } = {}) {
     const t0 = performance.now();
     const checks = [];
     const nodeVer = process.versions.node;
@@ -2620,25 +3323,29 @@ export class RepoEngine {
             : 'No existing *.test.ts/*.spec.tsx suites found; Wave 2 nanobots will still generate and verify new spec tests.',
     });
 
-    if (smoke && testFiles.length > 0 && canRunSmoke) {
+    if (smoke && (testFiles.length > 0 || runner.kind === 'script') && canRunSmoke) {
       const smokeTarget =
-        stack.adapter === 'python'
-          ? testFiles[0]
-          : testFiles.find(
-              (f) => !/(?:^|\/)(?:harness|e2e|storybook)\//i.test(f) && /\.(ts|js|mts|mjs|cjs)$/i.test(f)
-            ) ||
-            testFiles.find((f) => /\.(ts|js|mts|mjs|cjs)$/i.test(f)) ||
-            testFiles[0];
+        testFiles.length === 0
+          ? '(package.json:scripts.test)'
+          : stack.adapter === 'python'
+            ? testFiles[0]
+            : testFiles.find(
+                (f) => !/(?:^|\/)(?:harness|e2e|storybook)\//i.test(f) && /\.(ts|js|mts|mjs|cjs)$/i.test(f)
+              ) ||
+              testFiles.find((f) => /\.(ts|js|mts|mjs|cjs)$/i.test(f)) ||
+              testFiles[0];
       const smokeVer = await this.verifyInStaging(
         {},
         {
-          testFiles: [smokeTarget],
+          testFiles: testFiles.length > 0 ? [smokeTarget] : null,
           skipTypecheck: true,
           timeoutMs: timeoutMs ?? 60_000,
           projects,
+          stageBuild,
+          includeDist,
         }
       );
-      const errSnip = smokeVer.attributed_failures?.[0]?.error || '';
+      const errSnip = smokeVer.attributed_failures?.[0]?.error || smokeVer.error || '';
       const needsPlaywright = /ms-playwright|npx playwright install/i.test(errSnip);
       checks.push({
         check: 'runner_smoke',
@@ -2668,7 +3375,7 @@ export class RepoEngine {
     checks.push({
       check: 'hardlink_staging',
       ok: sameDev,
-      detail: `Staging parent ${stageParent} (${sameDev ? 'same filesystem -> O(1) inode hardlinks' : 'cross-device copy fallback'}${workspaceNote})`,
+      detail: `Staging parent ${stageParent} (${sameDev ? 'same filesystem -> O(1) copy-on-write FICLONE clones' : 'cross-device copy fallback'}${workspaceNote})`,
       advice:
         enclosingRoot !== realRepo
           ? 'Parent workspace siblings (e.g. ../supabase, ../fixtures, ../scripts) are symlink-mirrored automatically in staging.'

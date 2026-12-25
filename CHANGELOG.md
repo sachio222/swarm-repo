@@ -2,6 +2,14 @@
 
 Every published release of `swarm-repo` (and its synchronized mirror `nanite-swarm`), newest first.
 
+## v1.7.2 (2026-12-24)
+
+- **Auto-detected `dist/` / `build/` / `out/` staging, pre-test stage builds, and post-apply build hints (`--stage-build`, `--include-dist`):** Automatically detects when selected tests read `dist/`, `build/`, or `out/` (such as static-site HTML tests and compiled CLI tests), copies existing output folders into staging without shared hardlinks, runs `scripts.pretest` and `scripts.build` inside `stageDir` when non-test files changed or output folders are missing, and emits `post_apply_build_recommended` when working-tree `dist/` should be refreshed after `apply` (with `--stage-build`, `--no-stage-build`, and `--include-dist` CLI, MCP, and `.nanite-swarm.json` / `.swarm-repo.json` overrides; standard unit-test staging stays under `50 ms` when tests do not read build output folders).
+- **True copy-on-write (`COPYFILE_FICLONE`) staging inodes:** Replaces shared `fs.linkSync` hardlinks in staging with `COPYFILE_FICLONE` copy-on-write clones (with automatic `copyFileSync` fallback) so every staged file receives an independent inode and in-place `fs.writeFileSync` (`O_TRUNC`) writes by tests, SQLite fixtures, snapshots, or codegen never mutate the real checkout.
+- **SvelteKit, Nuxt, Astro, and Next.js generated `tsconfig` staging:** Copies generated `.json` and `.d.ts` type configs from `.svelte-kit/`, `.nuxt/`, `.astro/`, and `.next/types/` into staging (`< 2 ms`) without copying multi-hundred-MB framework build caches.
+- **Lockfile package-manager detection and custom `scripts.test` runners:** Detects `pnpm`, `yarn`, `bun`, or `npm` from lockfiles and executes custom `package.json` `scripts.test` harnesses (`mocha`, `ava`, `uvu`, `tsx`, `bun test`, and custom Node verifier scripts) automatically in staging.
+- **Binary-safe WAL deletion rollback and `undo`:** Stores lossless `base64` preimages in the Write-Ahead Log (WAL) rollback journal whenever a deleted or replaced file contains non-UTF-8 binary bytes (`.webp`, `.png`, `.ico`, `.woff2`, `.wasm`) so rollback and `undo` restore binary assets byte-for-byte.
+
 ## v1.7.1 (2026-12-24)
 
 - **Air-Traffic Control flight-plan claims and live peer radar (`swarm_claim`, `claim`, `SWARM_E_CLAIM_CONFLICT`):** Reserves target files and sub-file shard keys in RAM in `< 5 ms` before code generation starts, returning `SWARM_E_CLAIM_CONFLICT` on overlapping claims and broadcasting automatic `air_traffic` radar banners on `swarm_ticket_slice`, `swarm_doctor`, and `swarm_status` so concurrent agent windows route around active peer tasks before spending generation tokens.

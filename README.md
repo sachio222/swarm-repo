@@ -1,4 +1,4 @@
-# `swarm-repo` (v1.7.1)
+# `swarm-repo` (v1.7.2)
 
 [![Cross-OS Smoke & Transaction CI](https://github.com/sachio222/swarm-repo/actions/workflows/ci.yml/badge.svg)](https://github.com/sachio222/swarm-repo/actions/workflows/ci.yml)
 [![npm version](https://img.shields.io/npm/v/swarm-repo?color=10E589&label=npm)](https://www.npmjs.com/package/swarm-repo)
@@ -13,7 +13,7 @@
 - **3 concurrent coding sessions on 1 checkout (`NextShop`):** 3 top-level agents editing shared `commerce.ts` and `router.ts` at the same time merged in RAM via `txCompose` in **`31.4 s` (`0` worktrees, `-34.6%` token cost)** vs **`75.9 s`** across 3 Git worktrees (`2.42x` faster).
 - **Zero-`tsconfig` Vite 6 + React 19 `.jsx` feature wave (`swarm-lab/hub`):** Synthesized an in-memory `allowJs` graph, built 3 new `.js`/`.jsx` UI modules, updated `src/App.jsx`, verified `6/6` `.test.js`/`.test.jsx` suites (`0` retries), and passed production `vite build` (`4,583` modules in `2.55 s`) in **`38.3 s`**.
 
-## Air-Traffic Control Tower: Running Multiple Agents on One Checkout (`v1.7.1`)
+## Air-Traffic Control Tower: Running Multiple Agents on One Checkout (`v1.7.2`)
 
 When two or more open agent windows (Antigravity, Claude Code, Cursor, or Codex) run at the same time on one repository checkout, they coordinate automatically through the shared local Unix-socket (or Windows named-pipe) RAM daemon:
 
@@ -31,10 +31,11 @@ npx swarm-repo claim . src/checkout/refund.tsx --intent "Add Checkout V2 refund 
 
 - **Vite (`.js` / `.jsx` zero-`tsconfig` SPAs & `react-ts` `tsconfig.app.json` project references):** Synthesizes an in-memory `allowJs` AST graph when `tsconfig.json` is absent (`0` config files written to disk), follows `"references": [{ "path": "./tsconfig.app.json" }]`, parses `resolve.alias` from `vite.config.{js,ts,mjs}`, and catches JS/JSX syntax errors plus broken relative/alias imports and missing named exports in RAM.
 - **Zero-Config Browser ES Module Folders (`index.html` + modular `.js` / `.mjs`):** Indexes native ES module websites with zero `package.json` or bundler config, verifying module imports, named exports, and `node:test` suites in RAM and copy-on-write staging.
-- **Next.js & React (`.ts` / `.tsx`):** Supports `"jsx": "preserve"`, JSONC comments + `"extends"` chains, `@/*` `paths` aliases, CSS Modules (`*.module.css` identity Proxy), and `.svg`/`.png` asset imports.
-- **Python 3 (`pyproject.toml`, `requirements.txt`, or `*.py`):** Uses Python's standard-library `ast` module (zero extra `pip` dependencies) to extract compact `.pyi` 1-hop signature slices, validate syntax plus cross-module `from pkg.mod import sym` linkages in RAM, and run `pytest` or `unittest` inside copy-on-write hardlink staging.
+- **Next.js, SvelteKit, Nuxt, Astro & React (`.ts` / `.tsx`):** Supports `"jsx": "preserve"`, JSONC comments + `"extends"` chains, `@/*` `paths` aliases, generated `.json` and `.d.ts` type configs from `.svelte-kit/`, `.nuxt/`, `.astro/`, and `.next/types/` in staging (`< 2 ms`, without copying multi-hundred-MB framework build caches), CSS Modules (`*.module.css` identity Proxy), and `.svg`/`.png` asset imports.
+- **Static-Site Generators & Compiled CLIs (`dist/`, `build/`, `out/` Staging):** Auto-detects test suites that inspect `dist/`, `build/`, or `out/`, copies existing output folders into staging without shared hardlinks, runs `scripts.pretest` and `scripts.build` inside staging before tests whenever non-test files change or output folders are missing, and emits `post_apply_build_recommended` when working-tree `dist/` should be refreshed after `apply` (with `--stage-build`, `--no-stage-build`, and `--include-dist` overrides; standard unit-test staging stays under `50 ms` when tests do not read build outputs).
+- **Python 3 (`pyproject.toml`, `requirements.txt`, or `*.py`):** Uses Python's standard-library `ast` module (zero extra `pip` dependencies) to extract compact `.pyi` 1-hop signature slices, validate syntax plus cross-module `from pkg.mod import sym` linkages in RAM, and run `pytest` or `unittest` inside copy-on-write staging.
 - **Mixed `Python + web/` Full-Stack Repositories:** Lock the shared API/JSON contract first, then run `--tx` waves on both the Python backend and `./web` frontend (for Go or Rust backends, lock the JSON contract first and run disjoint 1-file backend slices).
-- **Node (`>= 20.10.0`) + Multi-Project Vitest / Jest / `node:test`:** Works across Node 20, 22 LTS, and 24 LTS (with synchronous `module.registerHooks` active automatically on Node `>= 22.15`), auto-detects `vitest` (`--project` flags and `300 s` default budget), `jest`, or `node --test`, symlink-mirrors parent workspace siblings (`../supabase`, `../fixtures`, `../scripts`) in `O(1)` hardlink staging, and baseline-filters pre-existing errors in untouched legacy files.
+- **Node (`>= 20.10.0`), Lockfile Package Managers & Custom `scripts.test` Harnesses:** Works across Node 20, 22 LTS, and 24 LTS (with synchronous `module.registerHooks` active automatically on Node `>= 22.15`), detects `pnpm`, `yarn`, `bun`, or `npm` from lockfiles, runs `vitest` (`--project` flags and `300 s` default budget), `jest`, `node --test`, or custom `package.json` `scripts.test` harnesses (`mocha`, `ava`, `uvu`, `tsx`, `bun test`, and custom Node verifier scripts), symlink-mirrors parent workspace siblings (`../supabase`, `../fixtures`, `../scripts`) in `COPYFILE_FICLONE` copy-on-write staging, and baseline-filters pre-existing errors in untouched legacy files.
 
 ## Sub-File Keyed Sharding (`N` Workers Into `1` Shared File) & Opt-In URL Liveness
 
@@ -62,12 +63,13 @@ npx swarm-repo map "Return the official state wildlife hunting regulations URL" 
 - **4 deterministic shard assembly modes:** `'object'` (sorted JS/TS exported object literal, optional `--as-const` and `--raw-expr`), `'json'` (sorted JSON object), `'python-dict'` (sorted Python dictionary literal), and `'barrel'` (`export *` / named barrel re-exports), plus `null` tombstones to remove a key.
 - **Opt-in `--verify-urls` (`verify_urls: true`):** Performs `0` network calls by default; when enabled on `verify`, `apply`, `run`, or `map`, runs concurrent HTTP HEAD/GET checks across URLs in the candidate overlay and blocks promotion if dead `404` URLs are present.
 
-## Distributed Safety & Crash-Recovery Guarantees (`v1.7.1`)
+## Distributed Safety & Crash-Recovery Guarantees (`v1.7.2`)
 
 - **Dirty-Worktree & Branch-Drift Refusal (`SWARM_E_DIRTY_WORKTREE`, `SWARM_E_STALE_BASE`):** Promotion blocks overwriting uncommitted Git edits unless `--allow-dirty` is passed, and blocks promoting transactions whose underlying disk files drifted after `tx_id` opened unless `--allow-stale` is passed (while auto-rebasing disjoint `txShard` additions across concurrent agent windows).
+- **True Copy-on-Write (`COPYFILE_FICLONE`) Isolated Staging Inodes:** Replaces shared `fs.linkSync` hardlinks in staging with `COPYFILE_FICLONE` copy-on-write clones (with automatic `copyFileSync` fallback) so every staged file receives an independent inode and in-place `fs.writeFileSync` (`O_TRUNC`) writes by tests, SQLite fixtures, snapshots, or codegen never mutate checkout files.
 - **Path & Symlink Sandbox (`SWARM_E_PATH_SANDBOX`, `SWARM_E_PAYLOAD_TOO_LARGE`):** Rejects `../` traversal, null bytes, symlink escapes outside `repoRoot`, writes into `.git/**`, `node_modules/**`, or `.env` secret files, overlays above `4 MiB` per file, and socket frames above `32 MiB`.
 - **Durable `tx_id` Sessions, Owner Leases & Optimistic Compare-and-Swap (`SWARM_E_TX_OWNER_MISMATCH`, `SWARM_E_TX_CAS_MISMATCH`, `SWARM_E_TX_NOT_FOUND`):** Active transactions (including session owner leases, flight-plan claims, and accumulated `txShard` entries) persist atomically across `180 s` daemon idle shutdowns and `SIGTERM` restarts, reconnect in-flight RPCs automatically, advance monotonic integer versions (`expected_version` compare-and-swap (CAS)), and support deletion tombstones (`null`).
-- **Two-Phase Write-Ahead Log (WAL) Rollback Journal (`SWARM_E_APPLY_ROLLED_BACK`) & `undo`:** Records pre-apply bytes and post-apply SHA-256 digests before touching any checkout file. Any mid-batch failure rolls back every touched file automatically, and `npx swarm-repo undo` restores the prior working tree while refusing to overwrite subsequent hand-edits (`SWARM_E_UNDO_CONFLICT` unless `--force`).
+- **Binary-Safe Two-Phase Write-Ahead Log (WAL) Rollback Journal (`SWARM_E_APPLY_ROLLED_BACK`) & `undo`:** Records pre-apply bytes (including lossless `base64` preimages whenever a deleted or replaced file contains non-UTF-8 binary bytes such as `.webp`, `.png`, `.ico`, `.woff2`, or `.wasm`) and post-apply SHA-256 digests before touching any checkout file. Any mid-batch failure rolls back every touched file byte-for-byte automatically, and `npx swarm-repo undo` restores the prior working tree while refusing to overwrite subsequent hand-edits (`SWARM_E_UNDO_CONFLICT` unless `--force`).
 - **HTTP Backoff & Rotating Flight Recorder (`observability.mjs`):** Header-only API auth (`x-goog-api-key`), `AbortController` timeouts (`SWARM_E_PROVIDER_TIMEOUT`), jittered retry + `Retry-After` on HTTP `429`/`5xx`, `MAX_TOKENS` truncation checks (`SWARM_E_OUTPUT_TRUNCATED`), and a `2 MiB` rotating JSONL flight log inspectable via `status` and `events`.
 
 ## Requirements
@@ -84,7 +86,7 @@ npx swarm-repo map "Return the official state wildlife hunting regulations URL" 
 npx swarm-repo doctor --smoke
 ```
 
-Run before spending model tokens to verify runtime hooks, module-graph resolution, baseline diagnostics, active `air_traffic` peer claims, auto-detected test runner (`vitest`, `jest`, `node:test`, `pytest`, or `unittest`), and same-filesystem `O(1)` hardlink staging.
+Run before spending model tokens to verify runtime hooks, module-graph resolution, baseline diagnostics, active `air_traffic` peer claims, auto-detected test runner (`vitest`, `jest`, `node:test`, `pytest`, `unittest`, or custom `scripts.test`), and `COPYFILE_FICLONE` copy-on-write staging.
 
 ### Onboard a repository for team-portable MCP + skill routing (zero API key required)
 
@@ -122,7 +124,7 @@ npx swarm-repo mcp --repo .
 
 Exposes JSON-RPC 2.0 `stdio` tools backed by the warm RAM daemon:
 
-- `swarm_doctor`: Verify module-graph config, baseline cleanliness, active `air_traffic` peer radar, and detected Vitest/Jest/`node:test`/`pytest`/`unittest` runner before starting a wave.
+- `swarm_doctor`: Verify module-graph config, baseline cleanliness, active `air_traffic` peer radar, and detected Vitest/Jest/`node:test`/`pytest`/`unittest`/custom `scripts.test` runner before starting a wave.
 - `swarm_ticket_slice`: Cut 100-220+ file `.d.ts` or `.pyi` planning prompts by `88-90%` while keeping 1-hop contract neighbors intact and broadcasting active `air_traffic` peer claims.
 - `swarm_claim`: Lock target files and sub-file shard keys in `< 5 ms` with an explicit task intent (`tx_id: "auto"` or task-scoped ID), returning `SWARM_E_CLAIM_CONFLICT` before model tokens are spent if a peer window holds an overlapping target.
 - `swarm_overlay_check`: Catch cross-file type, syntax, and import errors across the repository in `~20-60 ms` of RAM (or advance an owner-leased `tx_id` with `expected_version` CAS) before writing to disk.
@@ -131,7 +133,7 @@ Exposes JSON-RPC 2.0 `stdio` tools backed by the warm RAM daemon:
 - `swarm_target_slice`: Restrict each Wave 2 nanobot to its `2-4 KB` 1-hop `.d.ts`/`.pyi` + stub neighborhood (`93-95%` smaller prompt), keeping small models focused on their assigned target.
 - `swarm_impact`: Run only the test suites transitively importing edited modules during inner repair loops so feedback stays sub-second.
 - `swarm_tx_compose`: Auto-merge disjoint files across concurrent `tx_id` agent sessions on one checkout and isolate overlapping shared files for 1-turn arbitration.
-- `swarm_verify_and_apply`: Execute tests (plus optional `verify_urls: true` HTTP dead-link verification) inside a copy-on-write hardlink tree, serialize promotion through `promote.lock` (auto-rebasing disjoint shard keys across windows), and commit via the crash-atomic WAL only when every check passes.
-- `swarm_undo`: Restore the working tree from the latest WAL commit receipt while protecting any file edited by hand after commit.
+- `swarm_verify_and_apply`: Execute tests (with auto-detected `dist/`, `build/`, and `out/` stage builds, `stage_build` / `include_dist` overrides, and optional `verify_urls: true` HTTP dead-link verification) inside a `COPYFILE_FICLONE` copy-on-write staging tree, serialize promotion through `promote.lock` (auto-rebasing disjoint shard keys across windows), and commit via the binary-safe crash-atomic WAL only when every check passes.
+- `swarm_undo`: Restore the working tree (including binary assets via lossless `base64` preimages) from the latest WAL commit receipt while protecting any file edited by hand after commit.
 - `swarm_status`: Inspect active durable `tx_id` sessions, `air_traffic` peer radar claims, recent WAL `commit_receipt` digests, and recent JSONL flight-recorder events.
 - `swarm_tx_clear`: Drop finished or aborted `tx_id` overlays for the calling window (plus expired leases) without disturbing active sibling agent windows unless `all: true` is passed.

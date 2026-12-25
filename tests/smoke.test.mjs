@@ -7,7 +7,7 @@ import path from 'node:path';
 import { RepoEngine, extractVitestScriptConfig, findEnclosingWorkspaceRoot } from '../src/engine.mjs';
 import { initRepository } from '../src/init.mjs';
 
-test('swarm-repo v1.7.1 cross-OS Air-Traffic Control Tower, sub-file keyed sharding, zero-config browser ES modules, Python 3 AST waves, WAL apply, and undo', async (t) => {
+test('swarm-repo v1.7.2 cross-OS Air-Traffic Control Tower, COW stage-build, sub-file keyed sharding, zero-config browser ES modules, Python 3 AST waves, WAL apply, and undo', async (t) => {
   const parsed = extractVitestScriptConfig({
     scripts: { test: 'vitest run --project node --project browser' },
   });

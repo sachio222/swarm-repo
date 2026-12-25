@@ -1,4 +1,4 @@
-// Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 `stdio` server for `swarm-repo` v1.7.1.
+// Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 `stdio` server for `swarm-repo` v1.7.2.
 // Supports both newline-delimited JSON-RPC 2.0 (MCP 2024-11-05 / 2025-03-26 standard stdio) and Content-Length framing.
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -287,6 +287,16 @@ export const MCP_TOOLS = [
           description:
             'Opt-in HTTP HEAD/GET dead-link check across URLs in the overlay before disk promotion (default false; 0 network calls unless true).',
         },
+        stage_build: {
+          type: 'boolean',
+          description:
+            'Run package.json scripts.build inside the isolated staging tree before tests (auto-enabled when selected tests inspect dist/, build/, or out/ and non-test files changed; pass false to skip).',
+        },
+        include_dist: {
+          type: 'boolean',
+          description:
+            'Copy existing dist/, build/, or out/ artifacts into staging with isolated non-hardlinked inodes (auto-detected when tests reference dist/, build/, or out/).',
+        },
         projects: {
           type: 'array',
           items: { type: 'string' },
@@ -382,6 +392,16 @@ export const MCP_TOOLS = [
       properties: {
         repo: { type: 'string', description: 'Repository path to diagnose (defaults to server working directory).' },
         smoke: { type: 'boolean', description: 'Run a 1-file copy-on-write test smoke check in staging (default false).' },
+        stage_build: {
+          type: 'boolean',
+          description:
+            'Optional override to run (true) or skip (false) package.json scripts.build during smoke staging; defaults to auto-detection.',
+        },
+        include_dist: {
+          type: 'boolean',
+          description:
+            'Optional override to copy existing dist/, build/, or out/ artifacts into smoke staging; defaults to auto-detection.',
+        },
         projects: { type: 'array', items: { type: 'string' }, description: 'Optional Vitest project names override.' },
         timeout_ms: { type: 'integer', description: 'Optional smoke test timeout in milliseconds.' },
       },
@@ -429,7 +449,7 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
         result: {
           protocolVersion: params?.protocolVersion || PROTOCOL_VERSION,
           capabilities: { tools: {} },
-          serverInfo: { name: 'swarm-repo', version: '1.7.1' },
+          serverInfo: { name: 'swarm-repo', version: '1.7.2' },
         },
       };
     }
@@ -521,6 +541,10 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
         const timeoutMs = parseDurationMs(args.timeout_ms ?? null);
         const projects = normalizeProjectList(args.projects ?? null);
         const verifyUrls = Boolean(args.verify_urls);
+        const stageBuild =
+          args.stage_build !== undefined && args.stage_build !== null ? Boolean(args.stage_build) : null;
+        const includeDist =
+          args.include_dist !== undefined && args.include_dist !== null ? Boolean(args.include_dist) : null;
         if (args.apply) {
           out = await eng.applyVerified(args.overlay || {}, {
             txId,
@@ -529,6 +553,8 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
             verifyUrls,
             timeoutMs,
             projects,
+            stageBuild,
+            includeDist,
             allowDirty: Boolean(args.allow_dirty),
             allowStale: Boolean(args.allow_stale),
             owner: args.owner ? String(args.owner) : ctx.sessionOwnerId,
@@ -553,6 +579,8 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
                 verifyUrls,
                 timeoutMs,
                 projects,
+                stageBuild,
+                includeDist,
               });
             }
           } else {
@@ -561,6 +589,8 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
               verifyUrls,
               timeoutMs,
               projects,
+              stageBuild,
+              includeDist,
             });
           }
         }
@@ -578,11 +608,17 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
           : null;
         out = await eng.txCompose(txIds);
       } else if (tname === 'swarm_doctor') {
+        const stageBuild =
+          args.stage_build !== undefined && args.stage_build !== null ? Boolean(args.stage_build) : null;
+        const includeDist =
+          args.include_dist !== undefined && args.include_dist !== null ? Boolean(args.include_dist) : null;
         out = await eng.doctor({
           smoke: Boolean(args.smoke),
           timeoutMs: parseDurationMs(args.timeout_ms ?? null),
           projects: normalizeProjectList(args.projects ?? null),
           viewerOwner: ctx.sessionOwnerId,
+          ...(stageBuild !== null ? { stageBuild } : {}),
+          ...(includeDist !== null ? { includeDist } : {}),
         });
       } else if (tname === 'swarm_undo') {
         out = await eng.undo({

@@ -1,5 +1,5 @@
 // Write-Ahead Rollback Journal (WAL), deterministic `undo`, orphan staging reaper,
-// and auto-rotating 2 MiB JSONL Flight-Recorder observability for `swarm-repo` v1.6.
+// and auto-rotating 2 MiB JSONL Flight-Recorder observability for `swarm-repo` v1.7.2.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,7 +10,48 @@ const MAX_EVENT_LOG_BYTES = 2 * 1024 * 1024; // 2 MiB auto-rotating flight log c
 const MAX_WAL_HISTORY = 20;
 
 export function sha256Hex(content) {
+  if (Buffer.isBuffer(content) || content instanceof Uint8Array || ArrayBuffer.isView(content)) {
+    return crypto.createHash('sha256').update(content).digest('hex');
+  }
   return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
+function snapshotExistingFileForWal(filePath) {
+  const buf = fs.readFileSync(filePath);
+  const prevSha = sha256Hex(buf);
+  const asUtf8 = buf.toString('utf8');
+  const isLosslessUtf8 = !buf.includes(0) && Buffer.from(asUtf8, 'utf8').equals(buf);
+  if (isLosslessUtf8) {
+    return {
+      prev_encoding: 'utf8',
+      prev_content: asUtf8,
+      prev_base64: null,
+      prev_sha256: prevSha,
+    };
+  }
+  return {
+    prev_encoding: 'base64',
+    prev_content: null,
+    prev_base64: buf.toString('base64'),
+    prev_sha256: prevSha,
+  };
+}
+
+function hasRestorableWalPreimage(entry) {
+  return Boolean(
+    entry &&
+      entry.existed &&
+      ((entry.prev_encoding === 'base64' && typeof entry.prev_base64 === 'string') ||
+        (entry.prev_content !== null && entry.prev_content !== undefined))
+  );
+}
+
+function writeRestoredWalPreimage(tmpPath, entry) {
+  if (entry.prev_encoding === 'base64' && typeof entry.prev_base64 === 'string') {
+    fs.writeFileSync(tmpPath, Buffer.from(entry.prev_base64, 'base64'));
+  } else {
+    fs.writeFileSync(tmpPath, String(entry.prev_content ?? ''), 'utf8');
+  }
 }
 
 export function getRepoRuntimeDir(repoRoot) {
@@ -153,8 +194,14 @@ export async function commitOverlayWithWal(
         const lstat = fs.existsSync(target) ? fs.lstatSync(target) : null;
         const existed = Boolean(lstat && lstat.isFile());
         const prevMode = existed ? lstat.mode & 0o777 : null;
-        const prevContent = existed ? fs.readFileSync(target, 'utf8') : null;
-        const prevSha = prevContent !== null ? sha256Hex(prevContent) : null;
+        const prevSnap = existed
+          ? snapshotExistingFileForWal(target)
+          : {
+              prev_encoding: null,
+              prev_content: null,
+              prev_base64: null,
+              prev_sha256: null,
+            };
         const nextContent = isDel ? null : String(val);
         const nextSha = nextContent !== null ? sha256Hex(nextContent) : null;
         entries.push({
@@ -162,8 +209,10 @@ export async function commitOverlayWithWal(
           action: isDel ? 'delete' : 'write',
           existed,
           prev_mode: prevMode,
-          prev_sha256: prevSha,
-          prev_content: prevContent,
+          prev_encoding: prevSnap.prev_encoding,
+          prev_sha256: prevSnap.prev_sha256,
+          prev_content: prevSnap.prev_content,
+          prev_base64: prevSnap.prev_base64,
           next_sha256: nextSha,
         });
       }
@@ -215,10 +264,10 @@ export async function commitOverlayWithWal(
           const e = entries[touchedIndices[k]];
           const target = path.join(absRepo, e.rel);
           try {
-            if (e.existed && e.prev_content !== null) {
+            if (hasRestorableWalPreimage(e)) {
               fs.mkdirSync(path.dirname(target), { recursive: true });
               const rTmp = `${target}.rb-${process.pid}-${crypto.randomUUID().slice(0, 6)}`;
-              fs.writeFileSync(rTmp, e.prev_content, 'utf8');
+              writeRestoredWalPreimage(rTmp, e);
               if (e.prev_mode !== null && e.prev_mode !== undefined) {
                 fs.chmodSync(rTmp, e.prev_mode);
               }
@@ -394,7 +443,7 @@ export async function undoWalCommit(repoRoot, { journalId = null, force = false 
             if (!fs.existsSync(target)) {
               drifted.push(e.rel);
             } else {
-              const curSha = sha256Hex(fs.readFileSync(target, 'utf8'));
+              const curSha = sha256Hex(fs.readFileSync(target));
               if (curSha !== e.next_sha256) drifted.push(e.rel);
             }
           }
@@ -415,10 +464,10 @@ export async function undoWalCommit(repoRoot, { journalId = null, force = false 
       const removedCreatedFiles = [];
       for (const e of walDoc.entries || []) {
         const target = path.join(absRepo, e.rel);
-        if (e.existed && e.prev_content !== null) {
+        if (hasRestorableWalPreimage(e)) {
           fs.mkdirSync(path.dirname(target), { recursive: true });
           const tmp = `${target}.undo-${process.pid}-${crypto.randomUUID().slice(0, 6)}`;
-          fs.writeFileSync(tmp, e.prev_content, 'utf8');
+          writeRestoredWalPreimage(tmp, e);
           if (e.prev_mode !== null && e.prev_mode !== undefined) {
             fs.chmodSync(tmp, e.prev_mode);
           }

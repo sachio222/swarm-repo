@@ -55,10 +55,10 @@ function mergeMcpConfigFile(filePath, mcpEntry, { serversKey = 'mcpServers', ent
 export function buildAgentSkillMarkdown() {
   return `---
 name: swarm-repo
-description: Zero-worktree parallel TypeScript, JavaScript/ESM, React (.tsx & .jsx), Vite, Next.js, and Python 3 nanobot execution, multi-window Air-Traffic Control Tower coordination, and lock-free N-workers-into-1-file keyed sharding (v1.7.1). Replaces git worktree branches and serial git merge queues for 4+ file changes, breaking shared contract refactors, 10-40 worker data/registry maps, and concurrent multi-agent windows using < 5 ms flight-plan claims, ~30 ms RAM contract locks, 93-95% smaller 1-hop AST slices, optional URL liveness checks, crash-atomic Write-Ahead Log (WAL) apply, and instant undo.
+description: Zero-worktree parallel TypeScript, JavaScript/ESM, React (.tsx & .jsx), Vite, Next.js, and Python 3 nanobot execution, multi-window Air-Traffic Control Tower coordination, and lock-free N-workers-into-1-file keyed sharding (v1.7.2). Replaces git worktree branches and serial git merge queues for 4+ file changes, breaking shared contract refactors, 10-40 worker data/registry maps, and concurrent multi-agent windows using < 5 ms flight-plan claims, ~30 ms RAM contract locks, 93-95% smaller 1-hop AST slices, optional URL liveness checks, crash-atomic Write-Ahead Log (WAL) apply, and instant undo.
 ---
 
-# Zero-Worktree Parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python Waves (\`swarm-repo\` v1.7.1)
+# Zero-Worktree Parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python Waves (\`swarm-repo\` v1.7.2)
 
 Whenever a feature, breaking contract refactor, or research/registry fan-out touches **4 or more TypeScript, JavaScript/ESM, \`.tsx\`, \`.jsx\`, or Python \`.py\` files** (or when 10-40 parallel workers populate one shared file, or multiple coding agent windows share one checkout), use \`swarm-repo\` instead of creating \`git worktree\` branches. Isolated Git worktrees duplicate shared contract edits across branches and burn 60-80% of runtime resolving \`<<<<<<<\` merge conflicts; reserving flight plans and locking contracts or keyed shards in RAM first prevents collisions before any byte touches disk.
 
@@ -71,7 +71,7 @@ Whenever a feature, breaking contract refactor, or research/registry fan-out tou
 3. **Lock your flight plan in \`< 5 ms\` before writing code:** Call \`swarm_claim({ tx_id: "auto", intent: "<what you are building>", files: ["src/..."], shards: { "src/shared/map.mjs": ["GA"] } })\` (or \`npx swarm-repo claim . src/... --intent "..." --tx wave-a8f1\`) to lock your flight plan in \`< 5 ms\`. Overlapping whole-file or shard-key claims return \`SWARM_E_CLAIM_CONFLICT\` before model tokens are spent on colliding edits.
 4. **Owner leases, isolated resets, and disjoint-shard auto-rebase:** Owner leases (\`SWARM_E_TX_OWNER_MISMATCH\`) block accidental cross-window cart hijacking, \`swarm_tx_clear({})\` clears only your window's cart (preserving active sibling windows unless \`all: true\`), and \`apply\` serializes promotions while auto-rebasing disjoint \`swarm_tx_shard\` keys when two windows append to the same shared file one after another.
 
-## Supported Stacks (\`v1.7.1\`)
+## Supported Stacks (\`v1.7.2\`)
 
 - **TypeScript, Next.js & Vite (\`.ts\`, \`.tsx\`, \`.js\`, \`.jsx\`):** Full \`tsconfig.json\` (JSONC, \`extends\`, \`tsconfig.app.json\` project references, \`@/*\` paths), \`vite.config\` \`resolve.alias\`, and synthesized in-memory \`allowJs\` AST checking for zero-\`tsconfig\` Vite apps.
 - **Zero-Config Browser ES Module Folders (\`index.html\` + modular \`.js\`/\`.mjs\`):** Indexes and verifies native ES module websites with zero \`package.json\` or bundler config on disk.
@@ -113,6 +113,7 @@ npx swarm-repo map "Find official state wildlife agency regulations URL" --items
    - Merge distinct task sessions (\`tx_id = "checkout-refund-a8f1"\`, \`"billing-tax-c3d4"\`) in RAM via \`swarm_tx_compose({ tx_ids: ["checkout-refund-a8f1", "billing-tax-c3d4"] })\`.
 4. **Wave 3: Verify in copy-on-write staging & promote via crash-atomic WAL (or roll back via \`undo\`):**
    - Call \`swarm_verify_and_apply({ tx_id: "auto", apply: true, verify_urls: false })\` (protects dirty Git files unless \`allow_dirty: true\`, blocks stale base drift unless \`allow_stale: true\`, and serializes multi-window promotions while auto-rebasing disjoint shard keys).
+   - Static-site, CLI, and compiled-library repos whose tests inspect \`dist/\`, \`build/\`, or \`out/\` are auto-detected in staging, copy-seeded with isolated non-hardlinked inodes, and rebuilt via \`scripts.build\` inside staging when source files changed (with \`stage_build: true\` / \`--stage-build\` and \`include_dist: true\` / \`--include-dist\` overrides available).
    - Clear only your window's cart via \`swarm_tx_clear({})\`, inspect active durable transactions and events via \`swarm_status\`, or roll back the latest wave cleanly via \`swarm_undo\` (\`npx swarm-repo undo\`).
 `;
 }
