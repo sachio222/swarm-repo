@@ -78,9 +78,11 @@ Whenever a feature, breaking contract refactor, or research/registry fan-out tou
 - **Python 3 (\`pyproject.toml\`, \`requirements.txt\`, or \`*.py\`):** Native Python stdlib \`ast\` \`.pyi\` 1-hop slicing, RAM syntax and cross-module import/symbol verification, and \`pytest\` or \`unittest\` copy-on-write staging (zero extra \`pip\` packages needed).
 - **Mixed \`Python + web/\` Full-Stack Contract-First Waves:** Lock the shared HTTP/JSON schema first, then run \`--tx\` waves on both the Python root/backend and the \`./web\` frontend (for Go or Rust backends, lock the JSON contract first and assign disjoint 1-file backend slices).
 
-## Preflight Check (0 tokens, < 200 ms)
+## Preflight Check (0 tokens, < 200 ms) & Release Channels
 
 Run \`swarm_doctor\` (MCP tool) or \`npx swarm-repo doctor --smoke\` to verify runtime health, module-graph resolution, baseline diagnostics, active peer radar, and end-to-end test execution (\`vitest\`, \`jest\`, \`node:test\`, \`pytest\`, or \`unittest\`).
+- **Release channels (\`@latest\`, \`@next\`, \`@stable\`):** Install or upgrade persistently on \`PATH\` with \`npm i -g swarm-repo@latest\` (current release), \`npm i -g swarm-repo@next\` (same-day preview builds), or \`npm i -g swarm-repo@stable\` (7-day-soaked conservative channel). Keep \`npx swarm-repo\` tagless in \`.mcp.json\` and \`npx\` commands so \`npx\` resolves your global binary directly without extra registry round-trips.
+- **If npm \`min-release-age\` reports \`No versions available\`:** npm 11's \`npx\` ignores \`min-release-age-exclude\`; install globally onto \`PATH\` while keeping sub-dependencies age-checked via \`npm i -g --min-release-age-exclude=swarm-repo swarm-repo@latest\`.
 
 ## Mode A: Direct 3-Wave Nanobot Runner & Sharded Map-Reduce (when \`GEMINI_API_KEY\` or \`OPENAI_API_KEY\` is set)
 

@@ -80,13 +80,22 @@ npx swarm-repo map "Return the official state wildlife hunting regulations URL" 
 
 ## Quickstart
 
-### Preflight any Vite, Next.js, ESM, TypeScript, or Python repository (`< 200 ms`, `0` tokens)
+### Install or run via `npx` (`@latest`, `@next`, `@stable` release channels)
 
 ```sh
+# Zero-install via npx (keep npx tagless so global installs resolve locally in ~15 ms):
 npx swarm-repo doctor --smoke
+
+# Or install persistently onto PATH (like Claude Code):
+npm install -g swarm-repo@latest   # current production release
+npm install -g swarm-repo@next     # same-day preview / dogfood channel
+npm install -g swarm-repo@stable   # conservative 7-day-aged channel
+
+# If ~/.npmrc sets min-release-age (npm 11 "No versions available" on npx):
+npm install -g --min-release-age-exclude=swarm-repo swarm-repo@latest
 ```
 
-Run before spending model tokens to verify runtime hooks, module-graph resolution, baseline diagnostics, active `air_traffic` peer claims, auto-detected test runner (`vitest`, `jest`, `node:test`, `pytest`, `unittest`, or custom `scripts.test`), and `COPYFILE_FICLONE` copy-on-write staging.
+Run `doctor --smoke` before spending model tokens to verify runtime hooks, module-graph resolution, baseline diagnostics, active `air_traffic` peer claims, auto-detected test runner (`vitest`, `jest`, `node:test`, `pytest`, `unittest`, or custom `scripts.test`), and `COPYFILE_FICLONE` copy-on-write staging.
 
 ### Onboard a repository for team-portable MCP + skill routing (zero API key required)
 
