@@ -6,6 +6,16 @@
 
 `swarm-repo` coordinates multiple open coding agent windows on one Git checkout through a shared in-memory Air-Traffic Control Tower, runs parallel single-turn TypeScript, JavaScript/ESM, React/JSX (`.tsx` & `.jsx`), **Vite**, **Next.js**, and **Python 3** nanobots, and accumulates lock-free keyed sub-file shards across 10-40 parallel workers without creating `git worktree` branches or stalling in serial `git merge` queues.
 
+## In Plain English (60-Second Overview)
+
+Normally, when you run several AI coding agents on the same repo at once, Git worktrees give each agent its own cloned folder and branch so they do not step on each other. Every worktree duplicates your working tree on disk, eats memory, and forces you to merge branches one by one at the end, where shared files often stall in merge conflicts.
+
+`swarm-repo` keeps one Git checkout and runs a lightweight local daemon in memory between your open agent windows, like an air traffic control tower for file edits. Each window gets its own callsign and private staging cart. Before an agent spends tokens writing code, it reserves the files it plans to touch in under five milliseconds so a second window cannot collide with it. When two or thirty agents need to add entries to the same shared file, such as a route table, barrel export, JSON config, or Python dictionary, each agent submits its own keyed entry and the tower merges and auto-rebases them in memory. No worktree folders, no throwaway branch sprawl, and no merge queue.
+
+Nothing touches your real files until it passes checks. The tower checks types and imports across the whole repo in about thirty milliseconds of memory, then runs your test suite in an isolated scratch copy first. If an agent crashes, its lease expires automatically. If files on disk changed underneath a run, the tower refuses to overwrite them. And if an agent makes a bad edit, you have a sixteen-step undo ring in memory while drafting, plus surgical per-agent undo on disk that pulls out one agent's changes without wiping out another agent's work, while Git stays your permanent vault for commits and pull requests.
+
+On a Next.js shop benchmark, three agents editing shared features finished in thirty-one seconds through the tower versus seventy-six seconds across three Git worktrees, about two and a half times faster, and burned thirty-five percent fewer tokens.
+
 ## Measured Benchmarks Across Vite (`.jsx`), Next.js (`.tsx` + `@/*`), and 220-File Repositories
 
 - **220-file multi-domain feature (`CommerceMesh`, 220 baseline tests):** 5 parallel Git worktrees coded in `43 s` and then lost `135 s` resolving `<<<<<<<` merge conflicts and broken cross-branch route tests (`177.8 s` total wall time). `swarm-repo` locked `.d.ts` stubs in RAM (`~30 ms`), sliced each nanobot prompt by `95.3%` (`84.2 KB -> 4.0 KB`), and promoted one clean diff in **`52.5 s` (`3.38x` faster, `0` conflicts, `12.5%` lower price-weighted token cost, `242/242` tests passing)**.
