@@ -1,4 +1,4 @@
-// Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 `stdio` server for `swarm-repo` v1.7.3.
+// Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 `stdio` server for `swarm-repo` v1.7.4.
 // Supports both newline-delimited JSON-RPC 2.0 (MCP 2024-11-05 / 2025-03-26 standard stdio) and Content-Length framing.
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -274,6 +274,12 @@ export const MCP_TOOLS = [
           description:
             "Optional RAM transaction ID to verify and promote (pass 'auto' for this MCP window's session cart; if overlay is also provided and tx_id has not been opened yet, swarm_verify_and_apply stages overlay into tx_id automatically instead of requiring swarm_claim first; cleared automatically after a passing apply).",
         },
+        compose_tx_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional list of concurrent tx_ids to compose and promote atomically while recording per-tx rollback provenance in the WAL.',
+        },
         apply: {
           type: 'boolean',
           description: 'Set true to atomically write verified files to the working tree; false runs staging verification only.',
@@ -408,15 +414,114 @@ export const MCP_TOOLS = [
     },
   },
   {
-    name: 'swarm_undo',
+    name: 'swarm_tx_rollback',
     description:
-      'Atomically rolls back the most recent WAL-committed wave (or a specific journal_id) after verifying post-commit file hashes so subsequent hand-edits are protected.',
+      "Roll an active in-memory transaction (tx_id) back by N steps, restore an earlier checkpoint version (up to 16 versions), or surgically evict specific files or shard keys from the RAM cart without wiping other workers' staged edits or creating disk-deletion tombstones.",
     inputSchema: {
       type: 'object',
       properties: {
         repo: { type: 'string' },
-        journal_id: { type: 'string', description: 'Optional specific WAL journal_id from commit_receipt; defaults to latest COMMITTED wave.' },
-        force: { type: 'boolean', description: 'Override post-commit drift protection and force rollback (default false).' },
+        tx_id: {
+          type: 'string',
+          default: 'auto',
+          description:
+            "Active RAM transaction ID to roll back (defaults to 'auto', binding to this MCP window's unique session cart).",
+        },
+        to_version: {
+          type: 'integer',
+          description: 'Optional earlier checkpoint version to restore from the 16-version ring buffer.',
+        },
+        steps: {
+          type: 'integer',
+          default: 1,
+          description: 'Number of mutations to step backward when to_version, drop_files, and drop_shards are omitted (default 1).',
+        },
+        drop_files: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional relative file paths to evict from this RAM transaction without creating disk-deletion tombstones.',
+        },
+        drop_shards: {
+          type: 'object',
+          additionalProperties: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+          description:
+            "Optional map of relative file path -> array of shard keys to evict from the RAM cart while keeping other workers' shard keys intact.",
+        },
+        expected_version: {
+          type: 'integer',
+          description: 'Optional compare-and-swap (CAS) version guard on tx_id before rollback.',
+        },
+        check: {
+          type: 'boolean',
+          default: true,
+          description: 'Run immediate RAM overlay check after rolling back (default true).',
+        },
+        owner: {
+          type: 'string',
+          description: 'Optional explicit owner callsign (defaults to this MCP connection sessionOwnerId).',
+        },
+        allow_shared_tx: {
+          type: 'boolean',
+          description: 'Set true when rolling back a shared parent tx_id across coordinated subagents (default false).',
+        },
+      },
+    },
+  },
+  {
+    name: 'swarm_undo',
+    description:
+      "Roll back a committed promotion on disk (by latest wave, journal_id, or tx_id, surgically preserving other agents' auto-rebased shards and composed sibling transactions) or roll back an unpromoted active RAM transaction when tx_id has not been promoted yet.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string' },
+        journal_id: {
+          type: 'string',
+          description: 'Optional specific WAL journal_id from commit_receipt; omit to target tx_id or the latest COMMITTED wave.',
+        },
+        tx_id: {
+          type: 'string',
+          description:
+            "Optional transaction ID to roll back on disk (including one sub-tx of a composed promotion) or in RAM if unpromoted ('auto' resolves to this window's session cart).",
+        },
+        to_version: {
+          type: 'integer',
+          description: 'Optional checkpoint version to restore on an unpromoted RAM tx_id.',
+        },
+        steps: {
+          type: 'integer',
+          default: 1,
+          description: 'Number of steps to roll back on an unpromoted RAM tx_id (default 1).',
+        },
+        drop_files: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional relative file paths to evict from an unpromoted RAM tx_id.',
+        },
+        drop_shards: {
+          type: 'object',
+          additionalProperties: {
+            type: 'array',
+            items: { type: 'string' },
+          },
+          description: 'Optional map of relative file path -> array of shard keys to evict from an unpromoted RAM tx_id.',
+        },
+        force: {
+          type: 'boolean',
+          description: 'Override post-commit drift protection and force disk rollback (default false).',
+        },
+        owner: {
+          type: 'string',
+          description: 'Optional explicit owner callsign (defaults to this MCP connection sessionOwnerId).',
+        },
+        allow_shared_tx: {
+          type: 'boolean',
+          description: 'Set true when rolling back a shared parent RAM tx_id across coordinated subagents (default false).',
+        },
       },
     },
   },
@@ -449,7 +554,7 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
         result: {
           protocolVersion: params?.protocolVersion || PROTOCOL_VERSION,
           capabilities: { tools: {} },
-          serverInfo: { name: 'swarm-repo', version: '1.7.3' },
+          serverInfo: { name: 'swarm-repo', version: '1.7.4' },
         },
       };
     }
@@ -538,6 +643,16 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
         out = await eng.affectedTests(ov);
       } else if (tname === 'swarm_verify_and_apply') {
         const txId = resolveTxId(args.tx_id, ctx, { defaultToAuto: false });
+        const composeTxIds =
+          Array.isArray(args.compose_tx_ids) && args.compose_tx_ids.length > 0
+            ? args.compose_tx_ids
+                .map((t) =>
+                  t === 'auto' || (typeof t === 'string' && t.trim() === 'auto')
+                    ? ctx.defaultTxId
+                    : String(t || '').trim()
+                )
+                .filter(Boolean)
+            : null;
         const timeoutMs = parseDurationMs(args.timeout_ms ?? null);
         const projects = normalizeProjectList(args.projects ?? null);
         const verifyUrls = Boolean(args.verify_urls);
@@ -548,6 +663,7 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
         if (args.apply) {
           out = await eng.applyVerified(args.overlay || {}, {
             txId,
+            composeTxIds,
             expectedVersion: args.expected_version ?? null,
             selective: Boolean(args.selective),
             verifyUrls,
@@ -565,7 +681,55 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
           const directOv =
             args.overlay && typeof args.overlay === 'object' && !Array.isArray(args.overlay) ? args.overlay : {};
           const hasDirectOverlay = Object.keys(directOv).length > 0;
-          if (txId) {
+          if (composeTxIds && composeTxIds.length > 0) {
+            const comp = await eng.txCompose(composeTxIds);
+            if (!comp || comp.ok === false) {
+              out = comp || {
+                ok: false,
+                error_code: 'SWARM_E_TX_NOT_FOUND',
+                stage: 'tx_compose',
+                compose_tx_ids: composeTxIds,
+                error: 'Failed to compose transactions.',
+              };
+            } else {
+              const unresolved = (comp.overlapping_files || []).filter(
+                (u) => u && !Object.prototype.hasOwnProperty.call(directOv, u.path) && !Object.prototype.hasOwnProperty.call(directOv, './' + u.path)
+              );
+              if (unresolved.length > 0) {
+                out = {
+                  ok: false,
+                  error_code: 'SWARM_E_CLAIM_CONFLICT',
+                  stage: 'tx_compose',
+                  compose_tx_ids: composeTxIds,
+                  overlapping_files: comp.overlapping_files,
+                  error:
+                    'Cannot verify composed transactions (' +
+                    composeTxIds.join(', ') +
+                    ') because ' +
+                    unresolved.length +
+                    ' overlapping whole-file edit(s) need arbitration (' +
+                    unresolved.map((u) => u.path).join(', ') +
+                    '). Pass resolved file contents in overlay or use swarm_tx_shard.',
+                };
+              } else {
+                const txPart = txId ? (await eng.txGet(txId)).overlay || {} : {};
+                const ov = { ...txPart, ...(comp.disjoint_overlay || {}), ...directOv };
+                const verRes = await eng.verifyInStaging(ov, {
+                  selective: Boolean(args.selective),
+                  verifyUrls,
+                  timeoutMs,
+                  projects,
+                  stageBuild,
+                  includeDist,
+                });
+                out = {
+                  ...verRes,
+                  compose_tx_ids: composeTxIds,
+                  ...(txId ? { tx_id: txId } : {}),
+                };
+              }
+            }
+          } else if (txId) {
             let tx = await eng.txGet(txId);
             if (!tx.exists) {
               if (!hasDirectOverlay) {
@@ -650,10 +814,38 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
           ...(stageBuild !== null ? { stageBuild } : {}),
           ...(includeDist !== null ? { includeDist } : {}),
         });
+      } else if (tname === 'swarm_tx_rollback') {
+        const txId = resolveTxId(args.tx_id, ctx, { defaultToAuto: true });
+        out = await eng.txRollback(txId, {
+          toVersion: args.to_version ?? null,
+          steps: args.steps ?? 1,
+          dropFiles: Array.isArray(args.drop_files) ? args.drop_files : [],
+          dropShards:
+            args.drop_shards && typeof args.drop_shards === 'object' && !Array.isArray(args.drop_shards)
+              ? args.drop_shards
+              : {},
+          check: args.check !== false,
+          expectedVersion: args.expected_version ?? null,
+          owner: args.owner ? String(args.owner) : ctx.sessionOwnerId,
+          ownerPid: ctx.pid,
+          allowSharedTx: Boolean(args.allow_shared_tx),
+        });
       } else if (tname === 'swarm_undo') {
+        const txId = args.tx_id ? resolveTxId(args.tx_id, ctx, { defaultToAuto: false }) : null;
         out = await eng.undo({
           journalId: args.journal_id ? String(args.journal_id) : null,
+          txId,
+          toVersion: args.to_version ?? null,
+          steps: args.steps ?? 1,
+          dropFiles: Array.isArray(args.drop_files) ? args.drop_files : [],
+          dropShards:
+            args.drop_shards && typeof args.drop_shards === 'object' && !Array.isArray(args.drop_shards)
+              ? args.drop_shards
+              : {},
           force: Boolean(args.force),
+          owner: args.owner ? String(args.owner) : ctx.sessionOwnerId,
+          ownerPid: ctx.pid,
+          allowSharedTx: Boolean(args.allow_shared_tx),
         });
       } else if (tname === 'swarm_status') {
         const statusOut = await eng.status({

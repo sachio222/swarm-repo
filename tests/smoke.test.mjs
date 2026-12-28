@@ -7,7 +7,7 @@ import path from 'node:path';
 import { RepoEngine, buildFailureFocusedSnippet, extractStructuredTestFailures, extractVitestScriptConfig, findEnclosingWorkspaceRoot } from '../src/engine.mjs';
 import { initRepository } from '../src/init.mjs';
 
-test('swarm-repo v1.7.3 cross-OS Air-Traffic Control Tower, direct-overlay tx auto-open, leaf failure attribution, COW stage-build, sub-file keyed sharding, zero-config browser ES modules, Python 3 AST waves, WAL apply, and undo', async (t) => {
+test('swarm-repo v1.7.4 cross-OS Air-Traffic Control Tower, RAM txRollback, surgical shard-replaying WAL undo, direct-overlay tx auto-open, leaf failure attribution, COW stage-build, sub-file keyed sharding, zero-config browser ES modules, Python 3 AST waves, WAL apply, and undo', async (t) => {
   const parsed = extractVitestScriptConfig({
     scripts: { test: 'vitest run --project node --project browser' },
   });
@@ -169,4 +169,28 @@ test('swarm-repo v1.7.3 cross-OS Air-Traffic Control Tower, direct-overlay tx au
   const focused = buildFailureFocusedSnippet(sampleTap, 8000);
   assert.match(focused, /not ok 1 - harvest deadline 15-day badge/);
   await eng.txClear(null, { forceAll: true });
+
+  // 5. v1.7.4: Mid-flight RAM checkpoint rollback + out-of-order surgical WAL undo --tx
+  await eng.txPut('ram-wave', { 'src/good_step.ts': 'export const GOOD = 1;\n' }, true);
+  const badStep = await eng.txPut('ram-wave', { 'src/bad_step.ts': 'export const BAD: number = "oops";\n' }, true);
+  assert.equal(badStep.overlay_errors.length, 1);
+  const rbRes = await eng.txRollback('ram-wave', { steps: 1 });
+  assert.equal(rbRes.restored_from_version, 1, JSON.stringify(rbRes));
+  assert.deepEqual(rbRes.overlay_errors, []);
+  assert.equal(rbRes.tx_files.includes('src/bad_step.ts'), false);
+  assert.equal(rbRes.tx_files.includes('src/good_step.ts'), true);
+  await eng.txClear('ram-wave', { forceAll: true });
+
+  await eng.txShard('agent-1', { target: 'src/urls.ts', shardKey: 'NC', value: 'https://ncwildlife.org', check: false });
+  await eng.txShard('agent-2', { target: 'src/urls.ts', shardKey: 'TN', value: 'https://tn.gov/twra', check: false });
+  const app1 = await eng.applyVerified({}, { txId: 'agent-1', selective: true, allowDirty: true });
+  assert.equal(app1.ok, true, JSON.stringify(app1));
+  const app2 = await eng.applyVerified({}, { txId: 'agent-2', selective: true, allowDirty: true });
+  assert.equal(app2.ok, true, JSON.stringify(app2));
+
+  const surgicalUndo1 = await eng.undo({ txId: 'agent-1' });
+  assert.equal(surgicalUndo1.ok, true, JSON.stringify(surgicalUndo1));
+  const urlsAfterUndo1 = fs.readFileSync(path.join(web, 'src/urls.ts'), 'utf8');
+  assert.equal(urlsAfterUndo1.includes('ncwildlife.org'), false);
+  assert.equal(urlsAfterUndo1.includes('tn.gov/twra'), true);
 });

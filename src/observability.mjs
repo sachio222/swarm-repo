@@ -1,13 +1,15 @@
-// Write-Ahead Rollback Journal (WAL), deterministic `undo`, orphan staging reaper,
-// and auto-rotating 2 MiB JSONL Flight-Recorder observability for `swarm-repo` v1.7.2.
+// Write-Ahead Rollback Journal (WAL), surgical per-tx undo, causal shard replay,
+// orphan staging reaper, and 2 MiB rotating JSONL flight-recorder observability for `swarm-repo` v1.7.4.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SWARM_ERROR_CODES, isDeleteTombstone, isPidAlive, withFileLock } from './contracts.mjs';
+import { assembleShardedContent } from './shards.mjs';
 
 const MAX_EVENT_LOG_BYTES = 2 * 1024 * 1024; // 2 MiB auto-rotating flight log ceiling
 const MAX_WAL_HISTORY = 20;
+let lastWalTsMs = 0;
 
 export function sha256Hex(content) {
   if (Buffer.isBuffer(content) || content instanceof Uint8Array || ArrayBuffer.isView(content)) {
@@ -52,6 +54,56 @@ function writeRestoredWalPreimage(tmpPath, entry) {
   } else {
     fs.writeFileSync(tmpPath, String(entry.prev_content ?? ''), 'utf8');
   }
+}
+
+function restoreOrUnlinkWalEntry(absRepo, entry, restoredFiles, removedCreatedFiles) {
+  const target = path.join(absRepo, entry.rel);
+  if (hasRestorableWalPreimage(entry)) {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const tmp = `${target}.undo-${process.pid}-${crypto.randomUUID().slice(0, 6)}`;
+    writeRestoredWalPreimage(tmp, entry);
+    if (entry.prev_mode !== null && entry.prev_mode !== undefined) {
+      fs.chmodSync(tmp, entry.prev_mode);
+    }
+    fs.renameSync(tmp, target);
+    restoredFiles.push(entry.rel);
+  } else if (!entry.existed && fs.existsSync(target)) {
+    fs.unlinkSync(target);
+    removedCreatedFiles.push(entry.rel);
+  }
+}
+
+function writeUtf8TargetAtomic(targetPath, textContent, prevMode) {
+  let modeToApply = prevMode !== null && prevMode !== undefined ? prevMode : null;
+  if (modeToApply === null) {
+    try {
+      const st = fs.lstatSync(targetPath);
+      if (st.isFile()) modeToApply = st.mode & 0o777;
+    } catch {}
+  }
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmp = `${targetPath}.undo-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
+  fs.writeFileSync(tmp, String(textContent ?? ''), 'utf8');
+  if (modeToApply !== null && modeToApply !== undefined) {
+    fs.chmodSync(tmp, modeToApply);
+  }
+  fs.renameSync(tmp, targetPath);
+}
+
+function nextMonotonicWalTimestamp(walDir) {
+  let maxTs = lastWalTsMs;
+  try {
+    for (const f of fs.readdirSync(walDir)) {
+      const m = /^wal-(\d+)-/.exec(f);
+      if (m) {
+        const parsed = Number(m[1]);
+        if (Number.isFinite(parsed) && parsed > maxTs) maxTs = parsed;
+      }
+    }
+  } catch {}
+  const nextTs = Math.max(Date.now(), maxTs + 1);
+  lastWalTsMs = nextTs;
+  return nextTs;
 }
 
 export function getRepoRuntimeDir(repoRoot) {
@@ -174,7 +226,14 @@ function pruneOldWalEntries(walDir) {
 export async function commitOverlayWithWal(
   repoRoot,
   normalizedOverlay,
-  { correlationId = null, txId = null, failAtWriteIndex = -1 } = {}
+  {
+    correlationId = null,
+    txId = null,
+    owner = null,
+    shardMeta = null,
+    subTxs = null,
+    failAtWriteIndex = -1,
+  } = {}
 ) {
   const absRepo = path.resolve(repoRoot);
   const rtDir = getRepoRuntimeDir(absRepo);
@@ -190,6 +249,7 @@ export async function commitOverlayWithWal(
       for (const rel of sortedKeys) {
         const val = normalizedOverlay[rel];
         const isDel = isDeleteTombstone(val);
+        const action = isDel ? 'delete' : 'write';
         const target = path.join(absRepo, rel);
         const lstat = fs.existsSync(target) ? fs.lstatSync(target) : null;
         const existed = Boolean(lstat && lstat.isFile());
@@ -204,9 +264,31 @@ export async function commitOverlayWithWal(
             };
         const nextContent = isDel ? null : String(val);
         const nextSha = nextContent !== null ? sha256Hex(nextContent) : null;
+        const rawShard =
+          action === 'write' &&
+          shardMeta &&
+          typeof shardMeta === 'object' &&
+          shardMeta[rel] &&
+          typeof shardMeta[rel] === 'object' &&
+          !Array.isArray(shardMeta[rel])
+            ? shardMeta[rel]
+            : null;
+        const entryShardMeta = rawShard
+          ? {
+              options:
+                rawShard.options && typeof rawShard.options === 'object' && !Array.isArray(rawShard.options)
+                  ? { ...rawShard.options }
+                  : {},
+              entries:
+                rawShard.entries && typeof rawShard.entries === 'object' && !Array.isArray(rawShard.entries)
+                  ? { ...rawShard.entries }
+                  : {},
+            }
+          : null;
+
         entries.push({
           rel,
-          action: isDel ? 'delete' : 'write',
+          action,
           existed,
           prev_mode: prevMode,
           prev_encoding: prevSnap.prev_encoding,
@@ -214,20 +296,27 @@ export async function commitOverlayWithWal(
           prev_content: prevSnap.prev_content,
           prev_base64: prevSnap.prev_base64,
           next_sha256: nextSha,
+          shard_meta: entryShardMeta,
         });
       }
 
-      const tsNow = Date.now();
+      const tsNow = nextMonotonicWalTimestamp(walDir);
       const journalId = `wal-${tsNow}-${crypto.randomUUID().slice(0, 8)}`;
       const walPath = path.join(walDir, `${journalId}.json`);
+      const clonedSubTxs =
+        subTxs && typeof subTxs === 'object' && !Array.isArray(subTxs)
+          ? JSON.parse(JSON.stringify(subTxs))
+          : null;
       const walDoc = {
         journal_id: journalId,
         repo: absRepo,
         tx_id: txId,
+        owner: owner || null,
         correlation_id: correlationId,
         state: 'COMMITTING',
         created_at_ms: tsNow,
         created_at: new Date(tsNow).toISOString(),
+        sub_txs: clonedSubTxs,
         entries,
       };
       writeJsonAtomic(walPath, walDoc);
@@ -315,13 +404,23 @@ export async function commitOverlayWithWal(
       walDoc.state = 'COMMITTED';
       walDoc.committed_at = new Date().toISOString();
       walDoc.commit_digest = commitDigest;
+      if (walDoc.sub_txs && typeof walDoc.sub_txs === 'object') {
+        for (const sub of Object.values(walDoc.sub_txs)) {
+          if (sub && typeof sub === 'object' && !sub.state) {
+            sub.state = 'COMMITTED';
+          }
+        }
+      }
       writeJsonAtomic(walPath, walDoc);
       pruneOldWalEntries(walDir);
 
+      const subTxIds = walDoc.sub_txs ? Object.keys(walDoc.sub_txs).sort() : [];
       const receipt = {
         journal_id: journalId,
         state: 'COMMITTED',
         tx_id: txId,
+        owner: walDoc.owner,
+        sub_tx_ids: subTxIds,
         committed_at: walDoc.committed_at,
         commit_digest: commitDigest,
         files_written: filesWritten,
@@ -332,6 +431,8 @@ export async function commitOverlayWithWal(
         ok: true,
         journal_id: journalId,
         tx_id: txId,
+        owner: walDoc.owner,
+        sub_tx_ids: subTxIds,
         files_written: filesWritten.length,
         files_deleted: filesDeleted.length,
         commit_digest: commitDigest,
@@ -352,20 +453,31 @@ export function listWalReceipts(repoRoot, { limit = 10 } = {}) {
   const absRepo = path.resolve(repoRoot);
   const walDir = path.join(getRepoRuntimeDir(absRepo), 'wal');
   if (!fs.existsSync(walDir)) return [];
+  const maxItems = Math.max(0, Number(limit) || 0);
+  if (maxItems === 0) return [];
   const files = fs
     .readdirSync(walDir)
     .filter((f) => f.startsWith('wal-') && f.endsWith('.json'))
     .sort()
-    .slice(-limit)
+    .slice(-maxItems)
     .reverse();
   const out = [];
   for (const f of files) {
     try {
       const doc = JSON.parse(fs.readFileSync(path.join(walDir, f), 'utf8'));
+      const subTxMap =
+        doc.sub_txs && typeof doc.sub_txs === 'object' && !Array.isArray(doc.sub_txs) ? doc.sub_txs : null;
+      const subTxIds = subTxMap ? Object.keys(subTxMap).sort() : [];
+      const activeSubTxIds = subTxMap
+        ? subTxIds.filter((k) => subTxMap[k] && subTxMap[k].state === 'COMMITTED')
+        : [];
       out.push({
         journal_id: doc.journal_id,
         state: doc.state,
         tx_id: doc.tx_id || null,
+        owner: doc.owner || null,
+        sub_tx_ids: subTxIds,
+        active_sub_tx_ids: activeSubTxIds,
         created_at: doc.created_at,
         committed_at: doc.committed_at || null,
         commit_digest: doc.commit_digest || null,
@@ -377,14 +489,16 @@ export function listWalReceipts(repoRoot, { limit = 10 } = {}) {
 }
 
 /**
- * Atomically undoes the latest `COMMITTED` wave (or a named `journalId`), verifying post-apply hashes first
- * so subsequent user edits are never clobbered unless `force: true` is passed.
+ * Atomically undoes the latest `COMMITTED` wave, a named `journalId`, or a specific `txId`
+ * (including causal out-of-order shard replay across subsequent WALs and surgical sub-transaction peel-back).
  */
-export async function undoWalCommit(repoRoot, { journalId = null, force = false } = {}) {
+export async function undoWalCommit(repoRoot, { journalId = null, txId = null, force = false } = {}) {
   const absRepo = path.resolve(repoRoot);
   const rtDir = getRepoRuntimeDir(absRepo);
   const walDir = path.join(rtDir, 'wal');
   const lockPath = path.join(rtDir, 'apply.lock');
+  const normJournalId = typeof journalId === 'string' && journalId.trim() ? journalId.trim() : null;
+  const normTxId = typeof txId === 'string' && txId.trim() ? txId.trim() : null;
 
   return withFileLock(
     lockPath,
@@ -398,103 +512,474 @@ export async function undoWalCommit(repoRoot, { journalId = null, force = false 
         };
       }
 
-      let chosenPath = null;
-      let walDoc = null;
-      if (journalId) {
-        const p = path.join(walDir, `${journalId}.json`);
-        if (fs.existsSync(p)) {
-          chosenPath = p;
-          walDoc = JSON.parse(fs.readFileSync(p, 'utf8'));
+      const files = fs
+        .readdirSync(walDir)
+        .filter((f) => f.startsWith('wal-') && f.endsWith('.json'))
+        .sort();
+      const allWals = [];
+      for (const f of files) {
+        const fullPath = path.join(walDir, f);
+        try {
+          const doc = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+          if (doc && typeof doc === 'object') {
+            allWals.push({ file: f, fullPath, doc });
+          }
+        } catch {}
+      }
+
+      let targetIdx = -1;
+      let peelSubTxId = null;
+
+      if (normJournalId) {
+        targetIdx = allWals.findIndex((w) => w.doc.journal_id === normJournalId);
+        if (targetIdx >= 0 && normTxId) {
+          const doc = allWals[targetIdx].doc;
+          if (
+            doc.state === 'COMMITTED' &&
+            doc.tx_id !== normTxId &&
+            doc.sub_txs &&
+            typeof doc.sub_txs === 'object' &&
+            doc.sub_txs[normTxId] &&
+            doc.sub_txs[normTxId].state === 'COMMITTED'
+          ) {
+            const otherSiblings = Object.keys(doc.sub_txs).filter(
+              (k) => k !== normTxId && doc.sub_txs[k] && doc.sub_txs[k].state === 'COMMITTED'
+            );
+            peelSubTxId = otherSiblings.length > 0 ? normTxId : null;
+          }
+        }
+      } else if (normTxId) {
+        for (let i = allWals.length - 1; i >= 0; i--) {
+          const doc = allWals[i].doc;
+          if (doc.state !== 'COMMITTED') continue;
+          if (doc.tx_id === normTxId) {
+            targetIdx = i;
+            peelSubTxId = null;
+            break;
+          }
+          if (
+            doc.sub_txs &&
+            typeof doc.sub_txs === 'object' &&
+            doc.sub_txs[normTxId] &&
+            doc.sub_txs[normTxId].state === 'COMMITTED'
+          ) {
+            const otherSiblings = Object.keys(doc.sub_txs).filter(
+              (k) => k !== normTxId && doc.sub_txs[k] && doc.sub_txs[k].state === 'COMMITTED'
+            );
+            targetIdx = i;
+            peelSubTxId = otherSiblings.length > 0 ? normTxId : null;
+            break;
+          }
         }
       } else {
-        const files = fs
-          .readdirSync(walDir)
-          .filter((f) => f.startsWith('wal-') && f.endsWith('.json'))
-          .sort()
-          .reverse();
-        for (const f of files) {
-          const doc = JSON.parse(fs.readFileSync(path.join(walDir, f), 'utf8'));
-          if (doc.state === 'COMMITTED') {
-            chosenPath = path.join(walDir, f);
-            walDoc = doc;
+        for (let i = allWals.length - 1; i >= 0; i--) {
+          if (allWals[i].doc.state === 'COMMITTED') {
+            targetIdx = i;
             break;
           }
         }
       }
+
+      const chosenWal = targetIdx >= 0 ? allWals[targetIdx] : null;
+      const chosenPath = chosenWal ? chosenWal.fullPath : null;
+      const walDoc = chosenWal ? chosenWal.doc : null;
 
       if (!walDoc || walDoc.state !== 'COMMITTED') {
         return {
           ok: false,
           error_code: SWARM_ERROR_CODES.UNDO_NOT_FOUND,
           stage: 'undo',
-          error: journalId
-            ? `WAL journal '${journalId}' was not found in COMMITTED state.`
-            : 'No COMMITTED wave available to undo.',
+          error: normJournalId
+            ? `WAL journal '${normJournalId}' was not found in COMMITTED state.`
+            : normTxId
+              ? `No COMMITTED WAL wave or sub-transaction found for tx_id '${normTxId}'.`
+              : 'No COMMITTED wave available to undo.',
         };
       }
 
-      if (!force) {
-        const drifted = [];
-        for (const e of walDoc.entries || []) {
-          const target = path.join(absRepo, e.rel);
-          if (e.action === 'delete') {
-            if (fs.existsSync(target)) drifted.push(e.rel);
+      const laterCommittedWals = allWals
+        .slice(targetIdx + 1)
+        .filter((w) => w.doc && w.doc.state === 'COMMITTED');
+
+      function laterEntriesForFile(rel) {
+        const matches = [];
+        for (const w of laterCommittedWals) {
+          const entry = (w.doc.entries || []).find((e) => e && e.rel === rel);
+          if (entry) {
+            matches.push({ file: w.file, fullPath: w.fullPath, doc: w.doc, entry });
+          }
+        }
+        return matches;
+      }
+
+      // Case A: Surgical Sub-Transaction Peel out of a composed multi-agent WAL
+      if (peelSubTxId !== null) {
+        const subInfo = walDoc.sub_txs[peelSubTxId];
+        const remSubIds = Object.keys(walDoc.sub_txs)
+          .filter((k) => k !== peelSubTxId && walDoc.sub_txs[k]?.state === 'COMMITTED')
+          .sort();
+        const shardedRels = Object.keys(subInfo.shards || {}).sort();
+        const shardedRelSet = new Set(shardedRels);
+        const exclusiveFiles = (Array.isArray(subInfo.exclusive_files) ? subInfo.exclusive_files : []).filter(
+          (rel) => typeof rel === 'string' && !shardedRelSet.has(rel)
+        );
+
+        if (!force) {
+          const drifted = [];
+          for (const rel of exclusiveFiles) {
+            const e = (walDoc.entries || []).find((x) => x && x.rel === rel);
+            if (!e) continue;
+            const laters = laterEntriesForFile(rel);
+            if (laters.length > 0) {
+              drifted.push(rel);
+              continue;
+            }
+            const target = path.join(absRepo, rel);
+            if (e.action === 'delete') {
+              if (fs.existsSync(target)) drifted.push(rel);
+            } else if (!fs.existsSync(target) || sha256Hex(fs.readFileSync(target)) !== e.next_sha256) {
+              drifted.push(rel);
+            }
+          }
+
+          for (const rel of shardedRels) {
+            const e = (walDoc.entries || []).find((x) => x && x.rel === rel);
+            if (!e) continue;
+            if (e.action !== 'write' || (e.prev_encoding !== null && e.prev_encoding !== 'utf8')) {
+              drifted.push(rel);
+              continue;
+            }
+            const laters = laterEntriesForFile(rel);
+            const allLatersSharded = laters.every((lw) => lw.entry.action === 'write' && Boolean(lw.entry.shard_meta));
+            if (!allLatersSharded) {
+              drifted.push(rel);
+              continue;
+            }
+            const expectedSha = laters.length > 0 ? laters[laters.length - 1].entry.next_sha256 : e.next_sha256;
+            const target = path.join(absRepo, rel);
+            if (!fs.existsSync(target) || sha256Hex(fs.readFileSync(target)) !== expectedSha) {
+              drifted.push(rel);
+            }
+          }
+
+          if (drifted.length > 0) {
+            return {
+              ok: false,
+              error_code: SWARM_ERROR_CODES.UNDO_CONFLICT,
+              stage: 'undo',
+              journal_id: walDoc.journal_id,
+              tx_id: peelSubTxId,
+              drifted_files: drifted,
+              error: `Refusing to undo sub-transaction '${peelSubTxId}' in '${walDoc.journal_id}' because ${drifted.length} file(s) were edited or overwritten after commit (${drifted.join(', ')}). Pass --force to override.`,
+            };
+          }
+        }
+
+        const shardPlans = [];
+        for (const rel of shardedRels) {
+          const e = (walDoc.entries || []).find((x) => x && x.rel === rel);
+          if (!e) continue;
+          const remMergedEntries = {};
+          const remMergedOpts = { ...(e.shard_meta?.options || {}) };
+          for (const sid of remSubIds) {
+            const subShard = walDoc.sub_txs[sid]?.shards?.[rel];
+            if (subShard && typeof subShard === 'object') {
+              if (subShard.options && typeof subShard.options === 'object') {
+                Object.assign(remMergedOpts, subShard.options);
+              }
+              if (subShard.entries && typeof subShard.entries === 'object') {
+                Object.assign(remMergedEntries, subShard.entries);
+              }
+            }
+          }
+
+          const base0 = e.existed ? String(e.prev_content ?? '') : null;
+          const hasRemShards = Object.keys(remMergedEntries).length > 0;
+          let curText;
+          let curExisted;
+          let curSha;
+          if (hasRemShards) {
+            curText = String(
+              assembleShardedContent({
+                targetPath: rel,
+                baseContent: base0,
+                shards: remMergedEntries,
+                options: remMergedOpts,
+              }) ?? ''
+            );
+            curExisted = true;
+            curSha = sha256Hex(curText);
           } else {
-            if (!fs.existsSync(target)) {
+            curText = base0;
+            curExisted = Boolean(e.existed);
+            curSha = e.prev_sha256 || null;
+          }
+
+          const walEntryMutation = hasRemShards
+            ? { remove: false, shard_meta: { options: remMergedOpts, entries: remMergedEntries }, next_sha256: curSha }
+            : { remove: true };
+
+          const laterUpdates = [];
+          for (const lw of laterEntriesForFile(rel)) {
+            const le = lw.entry;
+            if (!le || le.action !== 'write' || !le.shard_meta) continue;
+            const prevExisted = curExisted;
+            const prevContent = curExisted ? curText : null;
+            const prevSha = curSha;
+            curText = String(
+              assembleShardedContent({
+                targetPath: rel,
+                baseContent: prevContent,
+                shards: le.shard_meta.entries || {},
+                options: le.shard_meta.options || {},
+              }) ?? ''
+            );
+            curExisted = true;
+            curSha = sha256Hex(curText);
+            laterUpdates.push({
+              lw,
+              prevExisted,
+              prevContent,
+              prevSha,
+              nextSha: curSha,
+            });
+          }
+
+          shardPlans.push({
+            rel,
+            entry: e,
+            walEntryMutation,
+            laterUpdates,
+            finalExisted: curExisted,
+            finalText: curText,
+          });
+        }
+
+        const restoredFiles = [];
+        const removedCreatedFiles = [];
+        const rebasedSharedFiles = [];
+        const entriesToRemove = new Set();
+
+        for (const rel of exclusiveFiles) {
+          const e = (walDoc.entries || []).find((x) => x && x.rel === rel);
+          if (!e) continue;
+          restoreOrUnlinkWalEntry(absRepo, e, restoredFiles, removedCreatedFiles);
+          entriesToRemove.add(rel);
+        }
+
+        const dirtyLaterWals = new Map();
+        for (const sp of shardPlans) {
+          const target = path.join(absRepo, sp.rel);
+          if (sp.walEntryMutation.remove) {
+            entriesToRemove.add(sp.rel);
+          } else {
+            sp.entry.shard_meta = sp.walEntryMutation.shard_meta;
+            sp.entry.next_sha256 = sp.walEntryMutation.next_sha256;
+          }
+
+          for (const upd of sp.laterUpdates) {
+            const le = upd.lw.entry;
+            le.existed = upd.prevExisted;
+            le.prev_encoding = upd.prevExisted ? 'utf8' : null;
+            le.prev_content = upd.prevContent;
+            le.prev_base64 = null;
+            le.prev_sha256 = upd.prevSha;
+            if (!upd.prevExisted) le.prev_mode = null;
+            le.next_sha256 = upd.nextSha;
+            dirtyLaterWals.set(upd.lw.fullPath, upd.lw.doc);
+          }
+
+          if (sp.finalExisted) {
+            writeUtf8TargetAtomic(target, sp.finalText, sp.entry.prev_mode);
+            rebasedSharedFiles.push(sp.rel);
+          } else if (fs.existsSync(target)) {
+            fs.unlinkSync(target);
+            removedCreatedFiles.push(sp.rel);
+          }
+        }
+
+        for (const [lwPath, lwDoc] of dirtyLaterWals.entries()) {
+          writeJsonAtomic(lwPath, lwDoc);
+        }
+
+        if (entriesToRemove.size > 0) {
+          walDoc.entries = (walDoc.entries || []).filter((x) => x && !entriesToRemove.has(x.rel));
+        }
+        walDoc.sub_txs[peelSubTxId].state = 'UNDONE';
+        walDoc.sub_txs[peelSubTxId].undone_at = new Date().toISOString();
+        writeJsonAtomic(chosenPath, walDoc);
+
+        recordRepoEvent(absRepo, 'undo.restored', {
+          ok: true,
+          mode: 'wal_sub_tx_peel',
+          journal_id: walDoc.journal_id,
+          tx_id: peelSubTxId,
+          restored_files: restoredFiles.length,
+          removed_created_files: removedCreatedFiles.length,
+          rebased_shared_files: rebasedSharedFiles.length,
+        });
+
+        return {
+          ok: true,
+          mode: 'wal_sub_tx_peel',
+          undone_journal_id: walDoc.journal_id,
+          undone_tx_id: peelSubTxId,
+          restored_files: restoredFiles,
+          removed_created_files: removedCreatedFiles,
+          rebased_shared_files: rebasedSharedFiles,
+        };
+      }
+
+      // Case B: Whole-Journal Undo (LIFO latest WAL or out-of-order older WAL with causal shard replay)
+      const drifted = [];
+      const plan = [];
+
+      for (const e of walDoc.entries || []) {
+        const laters = laterEntriesForFile(e.rel);
+        const target = path.join(absRepo, e.rel);
+        if (laters.length === 0) {
+          if (!force) {
+            if (e.action === 'delete') {
+              if (fs.existsSync(target)) drifted.push(e.rel);
+            } else if (!fs.existsSync(target) || sha256Hex(fs.readFileSync(target)) !== e.next_sha256) {
+              drifted.push(e.rel);
+            }
+          }
+          plan.push({ kind: 'direct', entry: e });
+        } else {
+          const canShardReplay =
+            e.action === 'write' &&
+            Boolean(e.shard_meta) &&
+            (e.prev_encoding === null || e.prev_encoding === 'utf8') &&
+            laters.every((lw) => lw.entry.action === 'write' && Boolean(lw.entry.shard_meta));
+
+          if (canShardReplay) {
+            if (!force) {
+              const newestLaterSha = laters[laters.length - 1].entry.next_sha256;
+              if (!fs.existsSync(target) || sha256Hex(fs.readFileSync(target)) !== newestLaterSha) {
+                drifted.push(e.rel);
+              }
+            }
+            plan.push({ kind: 'shard_replay', entry: e, laters });
+          } else {
+            if (!force) {
               drifted.push(e.rel);
             } else {
-              const curSha = sha256Hex(fs.readFileSync(target));
-              if (curSha !== e.next_sha256) drifted.push(e.rel);
+              plan.push({ kind: 'direct', entry: e });
             }
           }
         }
-        if (drifted.length > 0) {
-          return {
-            ok: false,
-            error_code: SWARM_ERROR_CODES.UNDO_CONFLICT,
-            stage: 'undo',
-            journal_id: walDoc.journal_id,
-            drifted_files: drifted,
-            error: `Refusing to undo '${walDoc.journal_id}' because ${drifted.length} file(s) were edited after commit (${drifted.join(', ')}). Pass --force to override.`,
-          };
+      }
+
+      if (drifted.length > 0) {
+        return {
+          ok: false,
+          error_code: SWARM_ERROR_CODES.UNDO_CONFLICT,
+          stage: 'undo',
+          journal_id: walDoc.journal_id,
+          ...(normTxId || walDoc.tx_id ? { tx_id: normTxId || walDoc.tx_id } : {}),
+          drifted_files: drifted,
+          error: `Refusing to undo '${walDoc.journal_id}' because ${drifted.length} file(s) were edited after commit (${drifted.join(', ')}). Pass --force to override.`,
+        };
+      }
+
+      for (const item of plan) {
+        if (item.kind !== 'shard_replay') continue;
+        const e = item.entry;
+        let curText = e.existed ? String(e.prev_content ?? '') : null;
+        let curExisted = Boolean(e.existed);
+        let curSha = e.prev_sha256 || null;
+        const laterUpdates = [];
+        for (const lw of item.laters) {
+          const le = lw.entry;
+          const prevExisted = curExisted;
+          const prevContent = curExisted ? curText : null;
+          const prevSha = curSha;
+          curText = String(
+            assembleShardedContent({
+              targetPath: e.rel,
+              baseContent: prevContent,
+              shards: le.shard_meta.entries || {},
+              options: le.shard_meta.options || {},
+            }) ?? ''
+          );
+          curExisted = true;
+          curSha = sha256Hex(curText);
+          laterUpdates.push({
+            lw,
+            prevExisted,
+            prevContent,
+            prevSha,
+            nextSha: curSha,
+          });
         }
+        item.replayResult = { laterUpdates, finalText: curText };
       }
 
       const restoredFiles = [];
       const removedCreatedFiles = [];
-      for (const e of walDoc.entries || []) {
-        const target = path.join(absRepo, e.rel);
-        if (hasRestorableWalPreimage(e)) {
-          fs.mkdirSync(path.dirname(target), { recursive: true });
-          const tmp = `${target}.undo-${process.pid}-${crypto.randomUUID().slice(0, 6)}`;
-          writeRestoredWalPreimage(tmp, e);
-          if (e.prev_mode !== null && e.prev_mode !== undefined) {
-            fs.chmodSync(tmp, e.prev_mode);
+      const rebasedSharedFiles = [];
+      const dirtyLaterWals = new Map();
+
+      for (const item of plan) {
+        const e = item.entry;
+        if (item.kind === 'direct') {
+          restoreOrUnlinkWalEntry(absRepo, e, restoredFiles, removedCreatedFiles);
+        } else if (item.kind === 'shard_replay') {
+          const { laterUpdates, finalText } = item.replayResult;
+          for (const upd of laterUpdates) {
+            const le = upd.lw.entry;
+            le.existed = upd.prevExisted;
+            le.prev_encoding = upd.prevExisted ? 'utf8' : null;
+            le.prev_content = upd.prevContent;
+            le.prev_base64 = null;
+            le.prev_sha256 = upd.prevSha;
+            if (!upd.prevExisted) le.prev_mode = null;
+            le.next_sha256 = upd.nextSha;
+            dirtyLaterWals.set(upd.lw.fullPath, upd.lw.doc);
           }
-          fs.renameSync(tmp, target);
+          writeUtf8TargetAtomic(path.join(absRepo, e.rel), finalText, e.prev_mode);
+          rebasedSharedFiles.push(e.rel);
           restoredFiles.push(e.rel);
-        } else if (!e.existed && fs.existsSync(target)) {
-          fs.unlinkSync(target);
-          removedCreatedFiles.push(e.rel);
         }
       }
 
+      for (const [lwPath, lwDoc] of dirtyLaterWals.entries()) {
+        writeJsonAtomic(lwPath, lwDoc);
+      }
+
+      const undoneAt = new Date().toISOString();
       walDoc.state = 'UNDONE';
-      walDoc.undone_at = new Date().toISOString();
+      walDoc.undone_at = undoneAt;
+      if (walDoc.sub_txs && typeof walDoc.sub_txs === 'object') {
+        for (const sub of Object.values(walDoc.sub_txs)) {
+          if (sub && typeof sub === 'object' && sub.state !== 'UNDONE') {
+            sub.state = 'UNDONE';
+            sub.undone_at = undoneAt;
+          }
+        }
+      }
       writeJsonAtomic(chosenPath, walDoc);
 
+      const undoneTxId = normTxId || walDoc.tx_id || null;
       recordRepoEvent(absRepo, 'undo.restored', {
         ok: true,
+        mode: 'wal_undo',
         journal_id: walDoc.journal_id,
+        tx_id: undoneTxId,
         restored_files: restoredFiles.length,
         removed_created_files: removedCreatedFiles.length,
+        rebased_shared_files: rebasedSharedFiles.length,
       });
 
       return {
         ok: true,
+        mode: 'wal_undo',
         undone_journal_id: walDoc.journal_id,
+        undone_tx_id: undoneTxId,
         restored_files: restoredFiles,
         removed_created_files: removedCreatedFiles,
+        rebased_shared_files: rebasedSharedFiles,
       };
     },
     { label: 'undo-wal' }

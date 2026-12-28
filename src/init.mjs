@@ -55,10 +55,10 @@ function mergeMcpConfigFile(filePath, mcpEntry, { serversKey = 'mcpServers', ent
 export function buildAgentSkillMarkdown() {
   return `---
 name: swarm-repo
-description: Zero-worktree parallel TypeScript, JavaScript/ESM, React (.tsx & .jsx), Vite, Next.js, and Python 3 nanobot execution, multi-window Air-Traffic Control Tower coordination, and lock-free N-workers-into-1-file keyed sharding (v1.7.3). Replaces git worktree branches and serial git merge queues for 4+ file changes, breaking shared contract refactors, 10-40 worker data/registry maps, and concurrent multi-agent windows using < 5 ms flight-plan claims, ~30 ms RAM contract locks, 93-95% smaller 1-hop AST slices, optional URL liveness checks, crash-atomic Write-Ahead Log (WAL) apply, and instant undo.
+description: Zero-worktree parallel TypeScript, JavaScript/ESM, React (.tsx & .jsx), Vite, Next.js, and Python 3 nanobot execution, multi-window Air-Traffic Control Tower coordination, and lock-free N-workers-into-1-file keyed sharding (v1.7.4). Replaces git worktree branches and serial git merge queues for 4+ file changes, breaking shared contract refactors, 10-40 worker data/registry maps, and concurrent multi-agent windows using < 5 ms flight-plan claims, ~30 ms RAM contract locks, 93-95% smaller 1-hop AST slices, optional URL liveness checks, crash-atomic Write-Ahead Log (WAL) apply, and instant undo.
 ---
 
-# Zero-Worktree Parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python Waves (\`swarm-repo\` v1.7.3)
+# Zero-Worktree Parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python Waves (\`swarm-repo\` v1.7.4)
 
 Whenever a feature, breaking contract refactor, or research/registry fan-out touches **4 or more TypeScript, JavaScript/ESM, \`.tsx\`, \`.jsx\`, or Python \`.py\` files** (or when 10-40 parallel workers populate one shared file, or multiple coding agent windows share one checkout), use \`swarm-repo\` instead of creating \`git worktree\` branches. Isolated Git worktrees duplicate shared contract edits across branches and burn 60-80% of runtime resolving \`<<<<<<<\` merge conflicts; reserving flight plans and locking contracts or keyed shards in RAM first prevents collisions before any byte touches disk.
 
@@ -71,7 +71,7 @@ Whenever a feature, breaking contract refactor, or research/registry fan-out tou
 3. **Lock your flight plan in \`< 5 ms\` before writing code:** Call \`swarm_claim({ tx_id: "auto", intent: "<what you are building>", files: ["src/..."], shards: { "src/shared/map.mjs": ["GA"] } })\` (or \`npx swarm-repo claim . src/... --intent "..." --tx wave-a8f1\`) to lock your flight plan in \`< 5 ms\`. Overlapping whole-file or shard-key claims return \`SWARM_E_CLAIM_CONFLICT\` before model tokens are spent on colliding edits.
 4. **Owner leases, isolated resets, and disjoint-shard auto-rebase:** Owner leases (\`SWARM_E_TX_OWNER_MISMATCH\`) block accidental cross-window cart hijacking, \`swarm_tx_clear({})\` clears only your window's cart (preserving active sibling windows unless \`all: true\`), and \`apply\` serializes promotions while auto-rebasing disjoint \`swarm_tx_shard\` keys when two windows append to the same shared file one after another.
 
-## Supported Stacks (\`v1.7.3\`)
+## Supported Stacks (\`v1.7.4\`)
 
 - **TypeScript, Next.js & Vite (\`.ts\`, \`.tsx\`, \`.js\`, \`.jsx\`):** Full \`tsconfig.json\` (JSONC, \`extends\`, \`tsconfig.app.json\` project references, \`@/*\` paths), \`vite.config\` \`resolve.alias\`, and synthesized in-memory \`allowJs\` AST checking for zero-\`tsconfig\` Vite apps.
 - **Zero-Config Browser ES Module Folders (\`index.html\` + modular \`.js\`/\`.mjs\`):** Indexes and verifies native ES module websites with zero \`package.json\` or bundler config on disk.
@@ -95,7 +95,7 @@ npx swarm-repo map "Find official state wildlife agency regulations URL" --items
 
 ## Mode B: Zero-Key Native Subagent Waves & Concurrent Sessions (MCP tools or CLI \`--tx\`)
 
-**Zero-Restart CLI Fallback:** If \`swarm_doctor\` is active as an MCP tool in the current session, call the \`swarm_*\` MCP tools directly with \`tx_id: "auto"\` (or a distinct task-scoped ID like \`tx_id: "checkout-refund-a8f1"\` when fanning out parallel subagents on one task). If MCP has not been reloaded in the current editor chat yet, run the identical \`npx swarm-repo <cmd> ... --tx <id>\` CLI commands immediately (\`ticket-slice\`, \`claim\`, \`check\`, \`shard\`, \`blast-radius\`, \`slice\`, \`verify\`, \`apply\`, \`undo\`) using \`--tx auto\` or a task-scoped ID like \`--tx wave-a8f1\` so no editor restart is required.
+**Zero-Restart CLI Fallback:** If \`swarm_doctor\` is active as an MCP tool in the current session, call the \`swarm_*\` MCP tools directly with \`tx_id: "auto"\` (or a distinct task-scoped ID like \`tx_id: "checkout-refund-a8f1"\` when fanning out parallel subagents on one task). If MCP has not been reloaded in the current editor chat yet, run the identical \`npx swarm-repo <cmd> ... --tx <id>\` CLI commands immediately (\`ticket-slice\`, \`claim\`, \`check\`, \`shard\`, \`tx-rollback\`, \`blast-radius\`, \`slice\`, \`verify\`, \`apply\`, \`undo\`) using \`--tx auto\` or a task-scoped ID like \`--tx wave-a8f1\` so no editor restart is required.
 - **Overlay payload schema:** Every \`overlay\` argument is a flat JSON map \`{"src/path.ts": "full file content", "src/deleted.ts": null}\` (accepts a JSON file path, inline JSON string, or \`-\` stdin).
 - **N-workers-into-1-file keyed sharding (\`swarm_tx_shard\` / \`swarm-repo shard\`):** When 10-40 parallel research or coding subagents must populate a single shared URL map, registry, route table, barrel export, Python dict, or JSON file, never have workers overwrite the whole file. Have each worker write ONLY its own key in RAM:
   - MCP: \`swarm_tx_shard({ tx_id: "auto", target: "src/shared/area-urls.mjs", shard_key: "GA", value: "https://georgiawildlife.com/hunting/regulations", export_name: "AREA_URLS" })\`
@@ -112,11 +112,11 @@ npx swarm-repo map "Find official state wildlife agency regulations URL" --items
 3. **Wave 2: Fan out 1-turn parallel subagents (1 file via \`swarm_target_slice\`, or 1 key via \`swarm_tx_shard\`):**
    - Give each file builder ONLY \`swarm_target_slice({ tx_id: "checkout-refund-a8f1", targets: ["src/..."] })\` (~3-4 KB) and validate via \`swarm_overlay_check({ tx_id: "checkout-refund-a8f1", overlay: workerFiles })\`.
    - Give each registry/research shard worker its key and record via \`swarm_tx_shard({ tx_id: "checkout-refund-a8f1", target: "...", shard_key: "...", value: ... })\`.
-   - Merge distinct task sessions (\`tx_id = "checkout-refund-a8f1"\`, \`"billing-tax-c3d4"\`) in RAM via \`swarm_tx_compose({ tx_ids: ["checkout-refund-a8f1", "billing-tax-c3d4"] })\`.
-4. **Wave 3: Verify in copy-on-write staging & promote via crash-atomic WAL (or roll back via \`undo\`):**
+   - Merge distinct task sessions (\`tx_id = "checkout-refund-a8f1"\`, \`"billing-tax-c3d4"\`) in RAM via \`swarm_tx_compose({ tx_ids: ["checkout-refund-a8f1", "billing-tax-c3d4"] })\` (or promote them together with per-\`tx_id\` WAL attribution via \`npx swarm-repo apply . --compose checkout-refund-a8f1,billing-tax-c3d4\`).
+4. **Wave 3: Verify in copy-on-write staging & promote via crash-atomic WAL (or roll back via \`tx-rollback\` / \`undo\`):**
    - Call \`swarm_verify_and_apply({ tx_id: "auto", apply: true, verify_urls: false })\` (protects dirty Git files unless \`allow_dirty: true\`, blocks stale base drift unless \`allow_stale: true\`, and serializes multi-window promotions while auto-rebasing disjoint shard keys). Passing a non-empty \`overlay\` alongside \`tx_id: "auto"\` (or \`--tx <id>\` on \`apply\` / \`verify\`) auto-opens the transaction if you did not call \`swarm_claim\` or \`swarm_overlay_check\` first, and still checks active peer window claims (\`SWARM_E_CLAIM_CONFLICT\`).
    - Static-site, CLI, and compiled-library repos whose tests inspect \`dist/\`, \`build/\`, or \`out/\` are auto-detected in staging, copy-seeded with isolated non-hardlinked inodes, and rebuilt via \`scripts.build\` inside staging when source files changed (with \`stage_build: true\` / \`--stage-build\` and \`include_dist: true\` / \`--include-dist\` overrides available).
-   - Clear only your window's cart via \`swarm_tx_clear({})\`, inspect active durable transactions and events via \`swarm_status\`, or roll back the latest wave cleanly via \`swarm_undo\` (\`npx swarm-repo undo\`).
+   - **Mid-flight RAM rollback & surgical post-promote undo:** Step a live transaction back up to 16 checkpoint versions (\`history_versions\` in \`txstore.json\`) or evict specific \`drop_files\` / \`drop_shards\` without wiping the cart via \`swarm_tx_rollback\` (\`npx swarm-repo tx-rollback\`), clear only your window's cart via \`swarm_tx_clear({})\`, inspect active durable transactions and events via \`swarm_status\`, or revert one committed agent wave surgically via \`swarm_undo({ tx_id })\` (\`npx swarm-repo undo --tx <id>\`, which reverts one agent's files and shard keys even after another agent auto-rebased onto the same shared file; omit \`tx_id\` to roll back the latest wave).
 `;
 }
 
@@ -201,7 +201,7 @@ export async function initRepository(
     next_steps: [
       'Call swarm_ticket_slice and swarm_claim({ tx_id: "auto", intent: "<task>", files: [...] }) before writing code so concurrent agent windows catch overlapping edits in < 5 ms before spending model tokens.',
       'If MCP has not been reloaded in this chat yet, run the --tx CLI twins immediately without restarting your editor (npx swarm-repo ticket-slice . "<task>", claim . src/file.ts --intent "<task>" --tx wave-a8f1, check . \'{"src/file.ts":"..."}\' --tx wave-a8f1, shard . src/map.mjs KEY \'"val"\' --tx wave-a8f1, slice . src/file.ts --tx wave-a8f1, apply . --tx wave-a8f1).',
-      'Reset only your window\'s cart with swarm_tx_clear({}) so active sibling windows stay intact, or roll back the latest committed wave with swarm_undo (npx swarm-repo undo .) while preserving files edited by hand afterward.',
+      'Step back in-flight edits with swarm_tx_rollback (npx swarm-repo tx-rollback), reset only your window\'s cart with swarm_tx_clear({}) so active sibling windows stay intact, or revert a committed wave surgically with swarm_undo({ tx_id }) (npx swarm-repo undo . --tx <id>) while preserving sibling auto-rebased shards and files edited by hand afterward.',
     ],
   };
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// `swarm-repo` v1.7.3 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot CLI & MCP server.
+// `swarm-repo` v1.7.4 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot CLI & MCP server.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,7 +8,7 @@ import { initRepository } from '../src/init.mjs';
 import { startMcpStdioServer } from '../src/mcp.mjs';
 import { runNanobotWaves, runShardedMap } from '../src/runner.mjs';
 
-const HELP_TEXT = `swarm-repo v1.7.3 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot engine
+const HELP_TEXT = `swarm-repo v1.7.4 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot engine
 
 Commands:
   swarm-repo doctor [repo] [--smoke] [--project NAME] [--test-timeout SEC] [--owner NAME] [--json]
@@ -52,19 +52,22 @@ Commands:
       Pinpoints every unlisted downstream caller broken by a contract change so each gets a 1-turn migrator.
 
   swarm-repo tx-compose <repo> [tx1,tx2,...]
-      Auto-merges disjoint files across concurrent RAM sessions on 1 checkout and isolates colliding shared files.
+      Auto-merges disjoint files and sub-file shards across concurrent RAM sessions on 1 checkout and isolates colliding shared files.
+
+  swarm-repo tx-rollback <repo> [tx_id] [--tx ID|auto] [--steps N] [--to-version N] [--drop-file PATH] [--drop-shard FILE:K1,K2] [--expected-version N] [--owner NAME] [--shared-tx] [--no-check]
+      Rolls an active RAM transaction back by N steps, restores a checkpoint version (up to 16), or evicts specific files or shard keys without disk tombstones.
 
   swarm-repo impact <repo> [overlay.json] [--tx ID]
       Selects only test suites transitively importing touched modules for sub-second repair loops.
 
-  swarm-repo verify <repo> [overlay.json] [--tx ID|auto] [--owner NAME] [--shared-tx] [--selective] [--verify-urls] [--stage-build] [--no-stage-build] [--include-dist] [--project NAME] [--test-timeout SEC]
+  swarm-repo verify <repo> [overlay.json] [--tx ID|auto] [--compose tx1,tx2] [--owner NAME] [--shared-tx] [--selective] [--verify-urls] [--stage-build] [--no-stage-build] [--include-dist] [--project NAME] [--test-timeout SEC]
       Runs parallel tests (+ optional staged build, dist/ copy-seeding, and HTTP dead-link checks) in a virtual workspace hardlink staging tree.
 
-  swarm-repo apply <repo> [overlay.json] [--tx ID|auto] [--owner NAME] [--shared-tx] [--selective] [--verify-urls] [--stage-build] [--no-stage-build] [--include-dist] [--project NAME] [--test-timeout SEC] [--expected-version N] [--allow-dirty] [--allow-stale]
-      Verifies tests (+ optional staged build, dist/ copy-seeding, and URL liveness) in copy-on-write staging and commits via a crash-atomic WAL.
+  swarm-repo apply <repo> [overlay.json] [--tx ID|auto] [--compose tx1,tx2] [--owner NAME] [--shared-tx] [--selective] [--verify-urls] [--stage-build] [--no-stage-build] [--include-dist] [--project NAME] [--test-timeout SEC] [--expected-version N] [--allow-dirty] [--allow-stale]
+      Verifies tests (+ optional staged build, dist/ copy-seeding, and URL liveness) in copy-on-write staging and commits via a crash-atomic WAL with per-tx provenance.
 
-  swarm-repo undo [repo] [journal_id] [--force]
-      Restores the working tree from the latest COMMITTED WAL receipt (refusing to clobber post-commit edits unless --force).
+  swarm-repo undo [repo] [journal_id] [--journal ID] [--tx ID] [--steps N] [--to-version N] [--drop-file PATH] [--drop-shard FILE:K1,K2] [--owner NAME] [--shared-tx] [--force]
+      Rolls back a committed WAL promotion on disk (by latest wave, journal_id, or tx_id while preserving sibling shards and composed peers) or rolls back an unpromoted RAM tx.
 
   swarm-repo status [repo] [--owner NAME] | swarm-repo events [repo] [--limit 25]
       Inspects durable tx_id sessions, flight-plan claims, recent WAL commit receipts, and the 2 MiB JSONL event flight recorder.
@@ -105,13 +108,31 @@ function parseFlags(argv) {
     'shared-tx',
     'all',
   ]);
-  const LIST_KEYS = new Set(['project', 'projects', 'shards']);
+  const LIST_KEYS = new Set([
+    'project',
+    'projects',
+    'shards',
+    'drop-file',
+    'drop-files',
+    'drop-shard',
+    'drop-shards',
+    'compose',
+  ]);
 
   const recordFlag = (k, val) => {
     if (LIST_KEYS.has(k)) {
       if (k === 'shards') {
         if (!Array.isArray(flags.shardsList)) flags.shardsList = [];
         flags.shardsList.push(val);
+      } else if (k === 'drop-file' || k === 'drop-files') {
+        if (!Array.isArray(flags.dropFilesList)) flags.dropFilesList = [];
+        flags.dropFilesList.push(val);
+      } else if (k === 'drop-shard' || k === 'drop-shards') {
+        if (!Array.isArray(flags.dropShardsList)) flags.dropShardsList = [];
+        flags.dropShardsList.push(val);
+      } else if (k === 'compose') {
+        if (!Array.isArray(flags.composeList)) flags.composeList = [];
+        flags.composeList.push(val);
       } else {
         if (!Array.isArray(flags.projects)) flags.projects = [];
         flags.projects.push(val);
@@ -198,6 +219,106 @@ function parseCliShardsFlag(rawShardsList) {
     }
   }
   return out;
+}
+
+function parseCliDropFilesFlag(rawList) {
+  const out = [];
+  if (!Array.isArray(rawList) || rawList.length === 0) return out;
+  const pushClean = (p) => {
+    const trimmed = String(p || '').trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  };
+  for (const item of rawList) {
+    if (item === undefined || item === null) continue;
+    const trimmed = String(item).trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('[')) {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        for (const p of parsed) pushClean(p);
+      }
+    } else {
+      for (const part of trimmed.split(',')) {
+        pushClean(part);
+      }
+    }
+  }
+  return out;
+}
+
+function parseCliDropShardsFlag(rawList) {
+  const out = {};
+  if (!Array.isArray(rawList) || rawList.length === 0) return out;
+  const mergeKeys = (target, keys) => {
+    const cleanTarget = String(target || '').trim();
+    if (!cleanTarget || keys.length === 0) return;
+    if (!out[cleanTarget]) out[cleanTarget] = [];
+    for (const k of keys) {
+      if (k && !out[cleanTarget].includes(k)) out[cleanTarget].push(k);
+    }
+  };
+
+  for (const item of rawList) {
+    if (item === undefined || item === null) continue;
+    const trimmed = String(item).trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('{')) {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [target, val] of Object.entries(parsed)) {
+          const keys = Array.isArray(val)
+            ? val.map((s) => String(s).trim()).filter(Boolean)
+            : String(val)
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean);
+          mergeKeys(target, keys);
+        }
+      }
+    } else {
+      let currentTarget = null;
+      for (const rawPart of trimmed.split(',')) {
+        const part = rawPart.trim();
+        if (!part) continue;
+        const colonIdx = part.lastIndexOf(':');
+        if (colonIdx > 0) {
+          currentTarget = part.slice(0, colonIdx).trim();
+          const key = part.slice(colonIdx + 1).trim();
+          if (key) mergeKeys(currentTarget, [key]);
+        } else if (currentTarget) {
+          mergeKeys(currentTarget, [part]);
+        } else {
+          throw new Error(`Invalid --drop-shard value '${trimmed}'. Expected '<file>:<key>' or JSON object.`);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function parseCliComposeFlag(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) return null;
+  const out = [];
+  const pushClean = (id) => {
+    const trimmed = String(id || '').trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  };
+  for (const item of rawList) {
+    if (item === undefined || item === null) continue;
+    const trimmed = String(item).trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('[')) {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        for (const id of parsed) pushClean(id);
+      }
+    } else {
+      for (const part of trimmed.split(',')) {
+        pushClean(part);
+      }
+    }
+  }
+  return out.length > 0 ? out : null;
 }
 
 function parseCliTimeoutFlag(flags) {
@@ -378,10 +499,70 @@ async function main() {
     return;
   }
 
-  if (cmd === 'undo') {
-    const repo = path.resolve(pos[0] || flags.repo || process.cwd());
+  if (cmd === 'tx-rollback') {
+    let repo;
+    let posTx;
+    if (flags.repo && pos.length > 0 && !isExistingDirectory(pos[0])) {
+      repo = path.resolve(flags.repo);
+      posTx = pos[0];
+    } else {
+      repo = path.resolve(pos[0] || flags.repo || process.cwd());
+      posTx = pos[1];
+    }
     const eng = new RepoEngine(repo);
-    const res = await eng.undo({ journalId: pos[1] || flags.journal || null, force: Boolean(flags.force) });
+    const txId = resolveCliTxId(posTx && !posTx.startsWith('-') ? posTx : flags.tx, { fallback: 'auto' });
+    const toVersion =
+      flags['to-version'] !== undefined && flags['to-version'] !== null && flags['to-version'] !== ''
+        ? Number(flags['to-version'])
+        : null;
+    const steps =
+      flags.steps !== undefined && flags.steps !== null && flags.steps !== '' ? Number(flags.steps) : 1;
+    const expVer =
+      flags['expected-version'] !== undefined && flags['expected-version'] !== null && flags['expected-version'] !== ''
+        ? Number(flags['expected-version'])
+        : null;
+    const shouldCheck = !flags['no-check'] && flags.check !== false && flags.check !== 'false';
+    const dropFiles = parseCliDropFilesFlag(flags.dropFilesList);
+    const dropShards = parseCliDropShardsFlag(flags.dropShardsList);
+    const res = await eng.txRollback(txId, {
+      toVersion,
+      steps,
+      dropFiles,
+      dropShards,
+      check: shouldCheck,
+      expectedVersion: expVer,
+      owner: cliOwner,
+      allowSharedTx: Boolean(flags['shared-tx']),
+    });
+    process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+    process.exit(res.ok ? 0 : 1);
+  }
+
+  if (cmd === 'undo') {
+    const firstIsJournal = Boolean(pos[0] && pos[0].startsWith('wal-') && !isExistingDirectory(pos[0]));
+    const repo = path.resolve(firstIsJournal ? flags.repo || process.cwd() : pos[0] || flags.repo || process.cwd());
+    const journalPos = firstIsJournal ? pos[0] : pos[1] && !pos[1].startsWith('-') ? pos[1] : null;
+    const eng = new RepoEngine(repo);
+    const txId = flags.tx ? resolveCliTxId(flags.tx, { fallback: null }) : null;
+    const toVersion =
+      flags['to-version'] !== undefined && flags['to-version'] !== null && flags['to-version'] !== ''
+        ? Number(flags['to-version'])
+        : null;
+    const steps =
+      flags.steps !== undefined && flags.steps !== null && flags.steps !== '' ? Number(flags.steps) : 1;
+    const dropFiles = parseCliDropFilesFlag(flags.dropFilesList);
+    const dropShards = parseCliDropShardsFlag(flags.dropShardsList);
+    const res = await eng.undo({
+      journalId: journalPos || flags.journal || null,
+      txId,
+      toVersion,
+      steps,
+      dropFiles,
+      dropShards,
+      force: Boolean(flags.force),
+      owner: cliOwner,
+      allowSharedTx: Boolean(flags['shared-tx']),
+    });
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
     process.exit(res.ok ? 0 : 1);
   }
@@ -602,9 +783,43 @@ async function main() {
     const directOv = pos[1] ? readOverlayArg(pos[1]) : {};
     const isInvalidDirectOv = !directOv || typeof directOv !== 'object' || Array.isArray(directOv);
     const hasDirectOverlay = isInvalidDirectOv || Object.keys(directOv).length > 0;
-    const vTxId = resolveCliTxId(flags.tx);
+    const composeTxIds = parseCliComposeFlag(flags.composeList);
+    const vTxId = flags.tx ? resolveCliTxId(flags.tx) : composeTxIds ? null : resolveCliTxId(null, { fallback: null });
     let ov = directOv;
-    if (vTxId) {
+    if (composeTxIds && !isInvalidDirectOv) {
+      const comp = await eng.txCompose(composeTxIds);
+      if (!comp || comp.ok === false) {
+        process.stdout.write(JSON.stringify(comp || { ok: false, stage: 'tx_compose' }, null, 2) + '\n');
+        process.exit(1);
+      }
+      const unresolved = (comp.overlapping_files || []).filter(
+        (u) =>
+          u &&
+          !Object.prototype.hasOwnProperty.call(directOv, u.path) &&
+          !Object.prototype.hasOwnProperty.call(directOv, './' + u.path)
+      );
+      if (unresolved.length > 0) {
+        const conflictRes = {
+          ok: false,
+          error_code: 'SWARM_E_CLAIM_CONFLICT',
+          stage: 'tx_compose',
+          compose_tx_ids: composeTxIds,
+          overlapping_files: comp.overlapping_files,
+          error:
+            'Cannot verify composed transactions (' +
+            composeTxIds.join(', ') +
+            ') because ' +
+            unresolved.length +
+            ' overlapping whole-file edit(s) need arbitration (' +
+            unresolved.map((u) => u.path).join(', ') +
+            '). Pass resolved file contents in overlay or use swarm_tx_shard.',
+        };
+        process.stdout.write(JSON.stringify(conflictRes, null, 2) + '\n');
+        process.exit(1);
+      }
+      const txPart = vTxId ? (await eng.txGet(vTxId)).overlay || {} : {};
+      ov = { ...txPart, ...(comp.disjoint_overlay || {}), ...directOv };
+    } else if (vTxId) {
       const tx = await eng.txGet(vTxId);
       if (!tx.exists) {
         if (!hasDirectOverlay) {
@@ -644,15 +859,21 @@ async function main() {
       stageBuild: cliStageBuild,
       includeDist: cliIncludeDist,
     });
-    const res = vTxId ? { ...verRes, tx_id: vTxId } : verRes;
+    const res = {
+      ...verRes,
+      ...(vTxId ? { tx_id: vTxId } : {}),
+      ...(composeTxIds ? { compose_tx_ids: composeTxIds } : {}),
+    };
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
     process.exit(res.ok ? 0 : 1);
   } else if (cmd === 'apply') {
     const ov = pos[1] ? readOverlayArg(pos[1]) : {};
     const expVer = flags['expected-version'] !== undefined ? Number(flags['expected-version']) : null;
-    const txId = flags.tx ? resolveCliTxId(flags.tx) : resolveCliTxId(null, { fallback: null });
+    const composeTxIds = parseCliComposeFlag(flags.composeList);
+    const txId = flags.tx ? resolveCliTxId(flags.tx) : composeTxIds ? null : resolveCliTxId(null, { fallback: null });
     const res = await eng.applyVerified(ov, {
       txId,
+      composeTxIds,
       expectedVersion: expVer,
       selective: Boolean(flags.selective),
       verifyUrls: Boolean(flags['verify-urls']),
@@ -680,8 +901,8 @@ async function main() {
     const res = await eng.discoverBlastRadius(ov);
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
   } else if (cmd === 'tx-compose') {
-    const txIds = pos.slice(1);
-    const res = await eng.txCompose(txIds.length > 0 ? txIds : null);
+    const txIds = parseCliComposeFlag(pos.slice(1));
+    const res = await eng.txCompose(txIds);
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
   } else {
     process.stderr.write(`Unknown command: ${cmd}\n\n${HELP_TEXT}`);

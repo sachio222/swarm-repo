@@ -1,9 +1,9 @@
-// Pure-Node zero-worktree TypeScript, JavaScript/JSX (Vite, Next.js & Vanilla ESM), and Python repository engine (`swarm-repo` v1.7.3).
+// Pure-Node zero-worktree TypeScript, JavaScript/JSX (Vite, Next.js & Vanilla ESM), and Python repository engine (`swarm-repo` v1.7.4).
 // Provides 1-hop AST `.d.ts` / Python signature neighborhood slicing, compiler blast-radius discovery,
 // Vitest / Jest / `node:test` / custom `scripts.test` / `pytest` / `unittest` auto-detected FICLONE copy-on-write staging
 // (with `fs.cpSync` build-output copy-seeding, framework generated tsconfig/.d.ts seeding, and pre-test stage builds),
-// `tx_id` RAM sessions + Air-Traffic Control Tower claims + lock-free sub-file keyed shards (`txShard`),
-// opt-in URL liveness verification, single-pass failure attribution, serializable promotion, and `doctor` preflight diagnostics.
+// `tx_id` RAM sessions + Air-Traffic Control Tower claims + lock-free sub-file keyed shards (`txShard`) + RAM checkpoint rollback (`txRollback`),
+// opt-in URL liveness verification, single-pass failure attribution, serializable promotion, surgical `undo`, and `doctor` preflight diagnostics.
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -1880,6 +1880,211 @@ export class RepoEngine {
 
   async txCompose(txIds = null) {
     return rpcDaemon(this.repo, { op: 'tx_compose', tx_ids: txIds });
+  }
+
+  async txRollback(
+    txId,
+    {
+      toVersion = null,
+      steps = 1,
+      dropFiles = [],
+      dropShards = {},
+      check = true,
+      expectedVersion = null,
+      owner = null,
+      ownerPid = null,
+      allowSharedTx = false,
+    } = {}
+  ) {
+    return rpcDaemon(this.repo, {
+      op: 'tx_rollback',
+      tx_id: txId,
+      to_version: toVersion,
+      steps,
+      drop_files: dropFiles,
+      drop_shards: dropShards,
+      check: check !== false,
+      expected_version: expectedVersion,
+      owner,
+      owner_pid: ownerPid,
+      allow_shared_tx: Boolean(allowSharedTx),
+    });
+  }
+
+  async _buildComposedWalProvenance(comp, composeTxIds, isOverriddenInOverlay) {
+    const walShardMeta = {};
+    const walSubTxs = {};
+    const rebased = Array.isArray(comp?.rebased_shards) ? [...comp.rebased_shards] : [];
+    const disjoint =
+      comp && comp.disjoint_overlay && typeof comp.disjoint_overlay === 'object' ? comp.disjoint_overlay : {};
+
+    const prov =
+      comp && comp.provenance && typeof comp.provenance === 'object' && !Array.isArray(comp.provenance)
+        ? comp.provenance
+        : null;
+    const candidateSubMap = prov ? prov.sub_txs || prov.subTxs || prov.txs || prov.by_tx || null : null;
+    let rawSubMap =
+      candidateSubMap && typeof candidateSubMap === 'object' && !Array.isArray(candidateSubMap)
+        ? candidateSubMap
+        : null;
+    if (
+      !rawSubMap &&
+      prov &&
+      composeTxIds.some(
+        (cid) =>
+          prov[cid] &&
+          typeof prov[cid] === 'object' &&
+          (Array.isArray(prov[cid].exclusive_files) || (prov[cid].shards && typeof prov[cid].shards === 'object'))
+      )
+    ) {
+      rawSubMap = prov;
+    }
+
+    const hasValidSubTxs = (subMap) => {
+      if (!subMap || typeof subMap !== 'object' || Array.isArray(subMap)) return false;
+      let sawAny = false;
+      for (const cid of composeTxIds) {
+        if (!Object.prototype.hasOwnProperty.call(subMap, cid)) continue;
+        const item = subMap[cid];
+        if (!item || typeof item !== 'object' || !Array.isArray(item.exclusive_files)) return false;
+        sawAny = true;
+        if (item.shards && typeof item.shards === 'object') {
+          if (Array.isArray(item.shards)) return false;
+          for (const sVal of Object.values(item.shards)) {
+            if (!sVal || typeof sVal !== 'object' || Array.isArray(sVal) || !('entries' in sVal)) {
+              return false;
+            }
+          }
+        }
+      }
+      return sawAny;
+    };
+
+    if (rawSubMap && hasValidSubTxs(rawSubMap)) {
+      const rawShardMap =
+        prov.shards || prov.shard_meta || prov.shardMeta || prov.shard_sources || comp.shard_meta || null;
+      if (rawShardMap && typeof rawShardMap === 'object' && !Array.isArray(rawShardMap)) {
+        for (const [rel, sInfo] of Object.entries(rawShardMap)) {
+          if (isOverriddenInOverlay(rel) || !Object.prototype.hasOwnProperty.call(disjoint, rel)) continue;
+          if (
+            sInfo &&
+            typeof sInfo === 'object' &&
+            !Array.isArray(sInfo) &&
+            sInfo.entries &&
+            typeof sInfo.entries === 'object'
+          ) {
+            walShardMeta[rel] = {
+              options: sInfo.options && typeof sInfo.options === 'object' ? { ...sInfo.options } : {},
+              entries: { ...sInfo.entries },
+            };
+          }
+        }
+      }
+      const preseededShardRels = new Set(Object.keys(walShardMeta));
+
+      for (const cid of composeTxIds) {
+        if (!Object.prototype.hasOwnProperty.call(rawSubMap, cid)) continue;
+        const sub = rawSubMap[cid] && typeof rawSubMap[cid] === 'object' ? rawSubMap[cid] : {};
+        const subShards = {};
+        if (sub.shards && typeof sub.shards === 'object' && !Array.isArray(sub.shards)) {
+          for (const [rel, sInfo] of Object.entries(sub.shards)) {
+            if (isOverriddenInOverlay(rel) || !Object.prototype.hasOwnProperty.call(disjoint, rel)) continue;
+            if (!sInfo || typeof sInfo !== 'object') continue;
+            const opts = sInfo.options && typeof sInfo.options === 'object' ? { ...sInfo.options } : {};
+            const ents = sInfo.entries && typeof sInfo.entries === 'object' ? { ...sInfo.entries } : {};
+            subShards[rel] = { options: opts, entries: ents };
+            if (!preseededShardRels.has(rel)) {
+              if (!walShardMeta[rel]) {
+                walShardMeta[rel] = { options: { ...opts }, entries: { ...ents } };
+              } else {
+                walShardMeta[rel] = {
+                  options: { ...walShardMeta[rel].options, ...opts },
+                  entries: { ...walShardMeta[rel].entries, ...ents },
+                };
+              }
+            }
+          }
+        }
+        const excl = Array.isArray(sub.exclusive_files)
+          ? sub.exclusive_files
+              .filter(
+                (rel) =>
+                  typeof rel === 'string' &&
+                  !isOverriddenInOverlay(rel) &&
+                  !Object.prototype.hasOwnProperty.call(subShards, rel)
+              )
+              .sort()
+          : [];
+        walSubTxs[cid] = {
+          state: 'COMMITTED',
+          exclusive_files: excl,
+          shards: subShards,
+        };
+      }
+
+      return { walShardMeta, walSubTxs, rebasedShards: rebased };
+    }
+
+    // Defensive fallback when comp.provenance is absent: inspect txGet(cid) for each cid in composeTxIds
+    const txRecords = new Map();
+    const fileTouchers = new Map();
+    for (const cid of composeTxIds) {
+      const t = await this.txGet(cid);
+      if (!t || !t.exists) continue;
+      txRecords.set(cid, t);
+      if (Array.isArray(t.rebased_shards)) {
+        rebased.push(...t.rebased_shards);
+      }
+      for (const rel of Object.keys(t.overlay || {})) {
+        if (!fileTouchers.has(rel)) fileTouchers.set(rel, []);
+        fileTouchers.get(rel).push(cid);
+      }
+    }
+
+    const exclByCid = new Map();
+    const shardsByCid = new Map();
+    for (const cid of txRecords.keys()) {
+      exclByCid.set(cid, []);
+      shardsByCid.set(cid, {});
+    }
+
+    for (const rel of Object.keys(disjoint).sort()) {
+      if (isOverriddenInOverlay(rel)) continue;
+      const touchers = fileTouchers.get(rel) || [];
+      if (touchers.length === 0) continue;
+      const allSharded = touchers.every((cid) => {
+        const t = txRecords.get(cid);
+        return Boolean(
+          t && t.overlay && t.overlay[rel] !== null && t.shards && Object.prototype.hasOwnProperty.call(t.shards, rel)
+        );
+      });
+      if (allSharded) {
+        let mergedOpts = {};
+        const mergedEnts = {};
+        for (const cid of touchers) {
+          const sInfo = txRecords.get(cid).shards[rel];
+          const opts = sInfo?.options && typeof sInfo.options === 'object' ? { ...sInfo.options } : {};
+          const ents = sInfo?.entries && typeof sInfo.entries === 'object' ? { ...sInfo.entries } : {};
+          mergedOpts = { ...mergedOpts, ...opts };
+          Object.assign(mergedEnts, ents);
+          shardsByCid.get(cid)[rel] = { options: opts, entries: ents };
+        }
+        walShardMeta[rel] = { options: mergedOpts, entries: mergedEnts };
+      } else if (touchers.length === 1) {
+        exclByCid.get(touchers[0]).push(rel);
+      }
+    }
+
+    for (const cid of composeTxIds) {
+      if (!txRecords.has(cid)) continue;
+      walSubTxs[cid] = {
+        state: 'COMMITTED',
+        exclusive_files: (exclByCid.get(cid) || []).sort(),
+        shards: shardsByCid.get(cid) || {},
+      };
+    }
+
+    return { walShardMeta, walSubTxs, rebasedShards: rebased };
   }
 
   async _getAirTrafficSafe({ viewerOwner = null, excludeTxId = null } = {}) {
@@ -3804,6 +4009,7 @@ export class RepoEngine {
       stageBuild = null,
       includeDist = null,
       txId = null,
+      composeTxIds = null,
       expectedVersion = null,
       owner = null,
       ownerPid = null,
@@ -3817,11 +4023,34 @@ export class RepoEngine {
     return withFileLock(
       promoteLockPath,
       async () => {
+        const directOverlayObj =
+          overlay && typeof overlay === 'object' && !Array.isArray(overlay) ? overlay : {};
         const hasDirectOverlay = Boolean(
           overlay && typeof overlay === 'object' && !Array.isArray(overlay) && Object.keys(overlay).length > 0
         );
+        const directOverlayNorm = hasDirectOverlay
+          ? normalizeAndValidateOverlay(this.repo, directOverlayObj, { allowEnvFiles })
+          : null;
+        const directOverlayRelSet = new Set([
+          ...Object.keys(directOverlayObj),
+          ...(directOverlayNorm && directOverlayNorm.ok ? Object.keys(directOverlayNorm.normalized) : []),
+        ]);
+        const isOverriddenInOverlay = (rel) =>
+          Boolean(
+            hasDirectOverlay &&
+              (Object.prototype.hasOwnProperty.call(directOverlayObj, rel) || directOverlayRelSet.has(rel))
+          );
+
+        const cleanComposeTxIds =
+          Array.isArray(composeTxIds) && composeTxIds.length > 0
+            ? Array.from(new Set(composeTxIds.map((id) => String(id || '').trim()).filter(Boolean)))
+            : null;
+        const hasComposeTxs = Boolean(cleanComposeTxIds && cleanComposeTxIds.length > 0);
+
         let effectiveOverlay = overlay || {};
         let rebasedShards = [];
+        let walShardMeta = {};
+        let walSubTxs = null;
         let tx = null;
         let autoCreatedTx = false;
 
@@ -3830,7 +4059,7 @@ export class RepoEngine {
         if (txId) {
           tx = await this.txGet(txId);
           if (!tx.exists) {
-            if (!hasDirectOverlay) {
+            if (!hasDirectOverlay && !hasComposeTxs) {
               recordRepoEvent(this.repo, 'apply.blocked', {
                 ok: false,
                 error_code: SWARM_ERROR_CODES.TX_NOT_FOUND,
@@ -3849,52 +4078,169 @@ export class RepoEngine {
                 attributed_failures: [],
               };
             }
-            const putRes = await this.txPut(txId, overlay, false, {
-              expectedVersion,
-              owner,
-              ownerPid,
-              allowSharedTx,
-            });
-            if (
-              !putRes.ok &&
-              putRes.error_code &&
-              putRes.error_code !== SWARM_ERROR_CODES.CLAIM_CONFLICT &&
-              !(allowEnvFiles && putRes.error_code === SWARM_ERROR_CODES.PATH_SANDBOX)
-            ) {
+            if (hasDirectOverlay && !hasComposeTxs) {
+              const putRes = await this.txPut(txId, overlay, false, {
+                expectedVersion,
+                owner,
+                ownerPid,
+                allowSharedTx,
+              });
+              if (
+                !putRes.ok &&
+                putRes.error_code &&
+                putRes.error_code !== SWARM_ERROR_CODES.CLAIM_CONFLICT &&
+                !(allowEnvFiles && putRes.error_code === SWARM_ERROR_CODES.PATH_SANDBOX)
+              ) {
+                recordRepoEvent(this.repo, 'apply.blocked', {
+                  ok: false,
+                  error_code: putRes.error_code,
+                  tx_id: txId,
+                });
+                return {
+                  ...putRes,
+                  overlay_errors: putRes.overlay_errors || [],
+                  downstream_errors: putRes.downstream_errors || [],
+                  test_passed: 0,
+                  test_failed: 0,
+                  attributed_failures: [],
+                };
+              }
+              autoCreatedTx = Boolean(putRes.tx_id);
+              tx = await this.txGet(txId);
+            }
+          }
+          if (tx && tx.exists) {
+            if (!allowSharedTx && tx.owner && owner && tx.owner !== owner && tx.lease_active !== false) {
+              const ownerMismatchCode = SWARM_ERROR_CODES.TX_OWNER_MISMATCH || 'SWARM_E_TX_OWNER_MISMATCH';
               recordRepoEvent(this.repo, 'apply.blocked', {
                 ok: false,
-                error_code: putRes.error_code,
+                error_code: ownerMismatchCode,
                 tx_id: txId,
+                active_owner: tx.owner,
+                requested_owner: owner,
               });
               return {
-                ...putRes,
-                overlay_errors: putRes.overlay_errors || [],
-                downstream_errors: putRes.downstream_errors || [],
+                ok: false,
+                error_code: ownerMismatchCode,
+                stage: 'tx_owner_guard',
+                tx_id: txId,
+                active_owner: tx.owner,
+                requested_owner: owner,
+                error: `Refusing to apply tx '${txId}' owned by active session '${tx.owner}' from caller '${owner}'. Use a distinct tx_id per agent window or pass allowSharedTx: true (--shared-tx) for coordinated shared transactions.`,
+                overlay_errors: [],
+                downstream_errors: [],
                 test_passed: 0,
                 test_failed: 0,
                 attributed_failures: [],
               };
             }
-            autoCreatedTx = Boolean(putRes.tx_id);
-            tx = await this.txGet(txId);
+            if (
+              !autoCreatedTx &&
+              expectedVersion !== null &&
+              expectedVersion !== undefined &&
+              tx.version !== Number(expectedVersion)
+            ) {
+              recordRepoEvent(this.repo, 'apply.blocked', {
+                ok: false,
+                error_code: SWARM_ERROR_CODES.TX_CAS_MISMATCH,
+                tx_id: txId,
+                expected_version: Number(expectedVersion),
+                actual_version: tx.version,
+              });
+              return {
+                ok: false,
+                error_code: SWARM_ERROR_CODES.TX_CAS_MISMATCH,
+                stage: 'tx_cas',
+                tx_id: txId,
+                expected_version: Number(expectedVersion),
+                actual_version: tx.version,
+                error: `Transaction '${txId}' version changed (expected ${expectedVersion}, actual ${tx.version}). Re-read state before applying.`,
+                overlay_errors: [],
+                downstream_errors: [],
+                test_passed: 0,
+                test_failed: 0,
+                attributed_failures: [],
+              };
+            }
+            if (!allowStale && (tx.stale_disk_conflicts || []).length > 0) {
+              recordRepoEvent(this.repo, 'apply.blocked', {
+                ok: false,
+                error_code: SWARM_ERROR_CODES.STALE_BASE,
+                tx_id: txId,
+                stale_files: tx.stale_disk_conflicts.map((s) => s.file),
+              });
+              return {
+                ok: false,
+                error_code: SWARM_ERROR_CODES.STALE_BASE,
+                stage: 'stale_base_guard',
+                tx_id: txId,
+                stale_disk_conflicts: tx.stale_disk_conflicts,
+                error: `Refusing to apply tx '${txId}' because ${tx.stale_disk_conflicts.length} base file(s) changed on disk after the transaction opened (${tx.stale_disk_conflicts.map((s) => s.file).join(', ')}). Pass --allow-stale (allow_stale: true) to override.`,
+                overlay_errors: [],
+                downstream_errors: [],
+                test_passed: 0,
+                test_failed: 0,
+                attributed_failures: [],
+              };
+            }
+            rebasedShards = Array.isArray(tx.rebased_shards) ? [...tx.rebased_shards] : [];
+            effectiveOverlay = { ...(tx.overlay || {}), ...(overlay || {}) };
+            if (!hasComposeTxs && tx.shards && typeof tx.shards === 'object') {
+              for (const [rel, sInfo] of Object.entries(tx.shards)) {
+                if (!isOverriddenInOverlay(rel) && sInfo && typeof sInfo === 'object') {
+                  walShardMeta[rel] = {
+                    options: sInfo.options || {},
+                    entries: sInfo.entries || {},
+                  };
+                }
+              }
+            }
           }
-          if (!allowSharedTx && tx.owner && owner && tx.owner !== owner && tx.lease_active !== false) {
-            const ownerMismatchCode = SWARM_ERROR_CODES.TX_OWNER_MISMATCH || 'SWARM_E_TX_OWNER_MISMATCH';
+        }
+
+        // 1b. Composed multi-txId promotion and per-tx WAL provenance extraction
+        if (hasComposeTxs) {
+          const comp = await this.txCompose(cleanComposeTxIds);
+          if (!comp || comp.ok === false) {
+            return {
+              ...(comp || {
+                ok: false,
+                error_code: SWARM_ERROR_CODES.TX_NOT_FOUND,
+                stage: 'tx_compose',
+                error: 'Failed to compose transactions.',
+              }),
+              overlay_errors: comp?.overlay_errors || [],
+              downstream_errors: comp?.downstream_errors || [],
+              test_passed: 0,
+              test_failed: 0,
+              attributed_failures: [],
+            };
+          }
+          const unresolved = (comp.overlapping_files || []).filter(
+            (ovItem) => ovItem && !isOverriddenInOverlay(ovItem.path)
+          );
+          if (unresolved.length > 0) {
             recordRepoEvent(this.repo, 'apply.blocked', {
               ok: false,
-              error_code: ownerMismatchCode,
-              tx_id: txId,
-              active_owner: tx.owner,
-              requested_owner: owner,
+              error_code: SWARM_ERROR_CODES.CLAIM_CONFLICT,
+              stage: 'tx_compose',
+              compose_tx_ids: cleanComposeTxIds,
+              overlapping_files: unresolved.length,
             });
             return {
               ok: false,
-              error_code: ownerMismatchCode,
-              stage: 'tx_owner_guard',
-              tx_id: txId,
-              active_owner: tx.owner,
-              requested_owner: owner,
-              error: `Refusing to apply tx '${txId}' owned by active session '${tx.owner}' from caller '${owner}'. Use a distinct tx_id per agent window or pass allowSharedTx: true (--shared-tx) for coordinated shared transactions.`,
+              error_code: SWARM_ERROR_CODES.CLAIM_CONFLICT,
+              stage: 'tx_compose',
+              compose_tx_ids: cleanComposeTxIds,
+              overlapping_files: comp.overlapping_files,
+              error:
+                'Cannot auto-apply composed transactions (' +
+                cleanComposeTxIds.join(', ') +
+                ') because ' +
+                unresolved.length +
+                ' overlapping whole-file edit(s) need arbitration (' +
+                unresolved.map((u) => u.path).join(', ') +
+                '). Pass resolved file contents in overlay or use swarm_tx_shard.',
               overlay_errors: [],
               downstream_errors: [],
               test_passed: 0,
@@ -3902,27 +4248,29 @@ export class RepoEngine {
               attributed_failures: [],
             };
           }
-          if (
-            !autoCreatedTx &&
-            expectedVersion !== null &&
-            expectedVersion !== undefined &&
-            tx.version !== Number(expectedVersion)
-          ) {
+          effectiveOverlay = {
+            ...(tx && tx.exists ? tx.overlay || {} : {}),
+            ...(comp.disjoint_overlay || {}),
+            ...(overlay || {}),
+          };
+          const compProv = await this._buildComposedWalProvenance(comp, cleanComposeTxIds, isOverriddenInOverlay);
+          walShardMeta = compProv.walShardMeta;
+          walSubTxs = Object.keys(compProv.walSubTxs).length > 0 ? compProv.walSubTxs : null;
+          if (compProv.rebasedShards.length > 0) {
+            rebasedShards = Array.from(new Set([...rebasedShards, ...compProv.rebasedShards]));
+          }
+          if (!hasDirectOverlay && Object.keys(effectiveOverlay).length === 0 && !walSubTxs) {
             recordRepoEvent(this.repo, 'apply.blocked', {
               ok: false,
-              error_code: SWARM_ERROR_CODES.TX_CAS_MISMATCH,
-              tx_id: txId,
-              expected_version: Number(expectedVersion),
-              actual_version: tx.version,
+              error_code: SWARM_ERROR_CODES.TX_NOT_FOUND,
+              compose_tx_ids: cleanComposeTxIds,
             });
             return {
               ok: false,
-              error_code: SWARM_ERROR_CODES.TX_CAS_MISMATCH,
-              stage: 'tx_cas',
-              tx_id: txId,
-              expected_version: Number(expectedVersion),
-              actual_version: tx.version,
-              error: `Transaction '${txId}' version changed (expected ${expectedVersion}, actual ${tx.version}). Re-read state before applying.`,
+              error_code: SWARM_ERROR_CODES.TX_NOT_FOUND,
+              stage: 'tx_lookup',
+              compose_tx_ids: cleanComposeTxIds,
+              error: `Composed transactions (${cleanComposeTxIds.join(', ')}) do not exist or were already cleared. Refusing to apply an empty overlay.`,
               overlay_errors: [],
               downstream_errors: [],
               test_passed: 0,
@@ -3930,29 +4278,6 @@ export class RepoEngine {
               attributed_failures: [],
             };
           }
-          if (!allowStale && (tx.stale_disk_conflicts || []).length > 0) {
-            recordRepoEvent(this.repo, 'apply.blocked', {
-              ok: false,
-              error_code: SWARM_ERROR_CODES.STALE_BASE,
-              tx_id: txId,
-              stale_files: tx.stale_disk_conflicts.map((s) => s.file),
-            });
-            return {
-              ok: false,
-              error_code: SWARM_ERROR_CODES.STALE_BASE,
-              stage: 'stale_base_guard',
-              tx_id: txId,
-              stale_disk_conflicts: tx.stale_disk_conflicts,
-              error: `Refusing to apply tx '${txId}' because ${tx.stale_disk_conflicts.length} base file(s) changed on disk after the transaction opened (${tx.stale_disk_conflicts.map((s) => s.file).join(', ')}). Pass --allow-stale (allow_stale: true) to override.`,
-              overlay_errors: [],
-              downstream_errors: [],
-              test_passed: 0,
-              test_failed: 0,
-              attributed_failures: [],
-            };
-          }
-          rebasedShards = Array.isArray(tx.rebased_shards) ? tx.rebased_shards : [];
-          effectiveOverlay = { ...(tx.overlay || {}), ...(overlay || {}) };
         }
 
         const rebasedShardFiles = new Set(
@@ -3970,7 +4295,7 @@ export class RepoEngine {
           recordRepoEvent(this.repo, 'apply.blocked', {
             ok: false,
             error_code: val.error_code,
-            tx_id: txId,
+            tx_id: txId || (hasComposeTxs ? cleanComposeTxIds.join('+') : null),
           });
           return {
             ...val,
@@ -3984,19 +4309,22 @@ export class RepoEngine {
         const cleanOverlay = val.normalized;
 
         // 2b. Peer-window Air-Traffic Control conflict guard
+        const composedSet = hasComposeTxs ? new Set(cleanComposeTxIds) : null;
         if (owner && !allowSharedTx && Object.keys(cleanOverlay).length > 0) {
           const airTraffic = await this._getAirTrafficSafe({ viewerOwner: owner, excludeTxId: txId });
+          const candidatePeers = (airTraffic.active_peers || []).filter(
+            (p) => !(composedSet && p && composedSet.has(p.tx_id))
+          );
           const peerConflicts = [];
           const cleanKeys = Object.keys(cleanOverlay).sort();
-          for (const peer of airTraffic.active_peers || []) {
+          for (const peer of candidatePeers) {
             if (!peer || !peer.owner || peer.owner === owner || peer.lease_active === false) continue;
             for (const rel of cleanKeys) {
-              const isMyShardedTarget = Boolean(
-                tx &&
-                  tx.shards &&
-                  Object.prototype.hasOwnProperty.call(tx.shards, rel) &&
-                  !(hasDirectOverlay && Object.prototype.hasOwnProperty.call(overlay, rel))
-              );
+              const myShardMetaForRel =
+                walShardMeta && Object.prototype.hasOwnProperty.call(walShardMeta, rel)
+                  ? walShardMeta[rel]
+                  : null;
+              const isMyShardedTarget = Boolean(myShardMetaForRel && !isOverriddenInOverlay(rel));
               const peerHasShardsOnRel = Boolean(
                 peer.sharded_targets &&
                   Object.prototype.hasOwnProperty.call(peer.sharded_targets, rel) &&
@@ -4009,9 +4337,9 @@ export class RepoEngine {
                 );
                 const myShardKeys = Array.from(
                   new Set([
-                    ...(Array.isArray(tx.shards[rel]?.shard_keys) ? tx.shards[rel].shard_keys : []),
-                    ...Object.keys(tx.shards[rel]?.entries || {}).filter(
-                      (k) => tx.shards[rel].entries[k] !== undefined
+                    ...(Array.isArray(tx?.shards?.[rel]?.shard_keys) ? tx.shards[rel].shard_keys : []),
+                    ...Object.keys(myShardMetaForRel.entries || {}).filter(
+                      (k) => myShardMetaForRel.entries[k] !== undefined
                     ),
                   ])
                 );
@@ -4051,16 +4379,16 @@ export class RepoEngine {
               ok: false,
               error_code: SWARM_ERROR_CODES.CLAIM_CONFLICT,
               stage: 'air_traffic_claim',
-              tx_id: txId,
+              tx_id: txId || (hasComposeTxs ? cleanComposeTxIds.join('+') : null),
               conflicts: peerConflicts.length,
             });
             return {
               ok: false,
               error_code: SWARM_ERROR_CODES.CLAIM_CONFLICT,
               stage: 'air_traffic_claim',
-              tx_id: txId,
+              tx_id: txId || (hasComposeTxs ? cleanComposeTxIds.join('+') : null),
               conflicts: peerConflicts,
-              active_peers: airTraffic.active_peers,
+              active_peers: candidatePeers,
               error: `Refusing to apply ${peerConflicts.length} file(s) actively claimed or staged by another agent window (${peerConflicts.map((c) => `${c.file} -> ${c.other_owner}${c.other_intent ? ' ("' + c.other_intent + '")' : ''}`).join(', ')}). Coordinate disjoint targets or wait for the peer session to promote first.`,
               overlay_errors: [],
               downstream_errors: [],
@@ -4074,15 +4402,21 @@ export class RepoEngine {
         // 3. Git dirty-file overwrite guard (exempting files auto-rebased onto a clean WAL commit from a concurrent window)
         if (!allowDirty) {
           const rawDirtyFiles = this.findDirtyOverlayTargets(cleanOverlay);
-          const dirtyFiles =
-            rebasedShardFiles.size > 0
-              ? rawDirtyFiles.filter((f) => !(rebasedShardFiles.has(f) && isCleanWalHeadOnDisk(this.repo, f)))
-              : rawDirtyFiles;
+          const hasShardedWalCandidates = rebasedShardFiles.size > 0 || (hasComposeTxs && Object.keys(walShardMeta).length > 0);
+          const dirtyFiles = hasShardedWalCandidates
+            ? rawDirtyFiles.filter(
+                (f) =>
+                  !(
+                    (rebasedShardFiles.has(f) || (hasComposeTxs && Object.prototype.hasOwnProperty.call(walShardMeta, f))) &&
+                    isCleanWalHeadOnDisk(this.repo, f)
+                  )
+              )
+            : rawDirtyFiles;
           if (dirtyFiles.length > 0) {
             recordRepoEvent(this.repo, 'apply.blocked', {
               ok: false,
               error_code: SWARM_ERROR_CODES.DIRTY_WORKTREE,
-              tx_id: txId,
+              tx_id: txId || (hasComposeTxs ? cleanComposeTxIds.join('+') : null),
               dirty_files: dirtyFiles,
             });
             return {
@@ -4192,9 +4526,13 @@ export class RepoEngine {
         }
 
         // 5. Crash-atomic Two-Phase WAL Commit (with automatic rollback on mid-batch fault)
+        const walTxId = txId || (hasComposeTxs ? cleanComposeTxIds.join('+') : null);
         const walRes = await commitOverlayWithWal(this.repo, cleanOverlay, {
           correlationId,
-          txId,
+          txId: walTxId,
+          owner,
+          shardMeta: Object.keys(walShardMeta).length > 0 ? walShardMeta : null,
+          subTxs: walSubTxs,
           failAtWriteIndex: _testFailAtWriteIndex,
         });
         if (!walRes.ok) {
@@ -4210,8 +4548,13 @@ export class RepoEngine {
 
         this._baselineErrSet = null;
 
-        if (txId) {
+        if (txId && (!hasComposeTxs || !cleanComposeTxIds.includes(txId))) {
           await this.txClear(txId, { owner, forceAll: Boolean(allowSharedTx) });
+        }
+        if (hasComposeTxs) {
+          for (const cid of cleanComposeTxIds) {
+            await this.txClear(cid, { owner, forceAll: true });
+          }
         }
 
         return {
@@ -4221,6 +4564,7 @@ export class RepoEngine {
           applied_files: walRes.applied_files,
           deleted_files: walRes.deleted_files,
           commit_receipt: walRes.commit_receipt,
+          ...(hasComposeTxs ? { composed_tx_ids: cleanComposeTxIds } : {}),
           ...(rebasedShards.length > 0 ? { rebased_shards: rebasedShards } : {}),
           ...(baseResult?.stage_build?.ran === true
             ? {
@@ -4235,8 +4579,65 @@ export class RepoEngine {
     );
   }
 
-  async undo({ journalId = null, force = false } = {}) {
-    return undoWalCommit(this.repo, { journalId, force });
+  async undo({
+    journalId = null,
+    txId = null,
+    toVersion = null,
+    steps = 1,
+    dropFiles = [],
+    dropShards = {},
+    force = false,
+    owner = null,
+    ownerPid = null,
+    allowSharedTx = false,
+  } = {}) {
+    const promoteLockPath = path.join(getRepoRuntimeDir(this.repo), 'promote.lock');
+    return withFileLock(
+      promoteLockPath,
+      async () => {
+        const hasRamArgs =
+          (toVersion !== null && toVersion !== undefined) ||
+          (Array.isArray(dropFiles) && dropFiles.length > 0) ||
+          Boolean(dropShards && typeof dropShards === 'object' && Object.keys(dropShards).length > 0);
+        if (hasRamArgs) {
+          if (!txId) {
+            return {
+              ok: false,
+              error_code: SWARM_ERROR_CODES.TX_NOT_FOUND,
+              stage: 'tx_rollback',
+              error: 'RAM rollback options (to_version, drop_files, drop_shards) require a tx_id (--tx).',
+            };
+          }
+          return await this.txRollback(txId, {
+            toVersion,
+            steps,
+            dropFiles,
+            dropShards,
+            owner,
+            ownerPid,
+            allowSharedTx,
+          });
+        }
+        if (txId && !journalId) {
+          const walUndo = await undoWalCommit(this.repo, { txId, force });
+          if (walUndo.ok || walUndo.error_code !== SWARM_ERROR_CODES.UNDO_NOT_FOUND) {
+            return walUndo;
+          }
+          const liveTx = await this.txGet(txId);
+          if (liveTx && liveTx.exists) {
+            return await this.txRollback(txId, {
+              steps,
+              owner,
+              ownerPid,
+              allowSharedTx,
+            });
+          }
+          return walUndo;
+        }
+        return await undoWalCommit(this.repo, { journalId, txId, force });
+      },
+      { timeoutMs: 60_000, staleMs: 120_000, label: 'repo-undo' }
+    );
   }
 
   async status({ eventLimit = 25, viewerOwner = null } = {}) {
