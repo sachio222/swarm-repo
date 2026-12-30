@@ -387,7 +387,96 @@ function detectPythonFramework(absRoot) {
   return 'python';
 }
 
-export function detectProjectStack(repoRoot) {
+export function normalizeAdapterOverride(raw) {
+  if (typeof raw !== 'string') return null;
+  const norm = raw.trim().toLowerCase();
+  if (!norm || norm === 'auto') return null;
+  if (norm === 'python' || norm === 'py' || norm === 'pytest') {
+    return 'python';
+  }
+  if (
+    norm === 'ts-js-vite' ||
+    norm === 'ts' ||
+    norm === 'js' ||
+    norm === 'typescript' ||
+    norm === 'javascript' ||
+    norm === 'vite' ||
+    norm === 'nextjs' ||
+    norm === 'next' ||
+    norm === 'node'
+  ) {
+    return 'ts-js-vite';
+  }
+  return null;
+}
+
+export function readRepoAdapterConfig(absRoot) {
+  if (!absRoot) return null;
+  const root = path.resolve(absRoot);
+  for (const fname of ['.nanite-swarm.json', '.swarm-repo.json']) {
+    const fp = path.join(root, fname);
+    if (!fs.existsSync(fp)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      if (parsed && typeof parsed === 'object' && typeof parsed.adapter === 'string' && parsed.adapter.trim()) {
+        return normalizeAdapterOverride(parsed.adapter);
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function isJsWorkspaceContainer(absRoot) {
+  if (
+    ['pnpm-workspace.yaml', 'pnpm-workspace.yml', 'turbo.json', 'nx.json', 'lerna.json'].some((f) =>
+      fs.existsSync(path.join(absRoot, f))
+    )
+  ) {
+    return true;
+  }
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(absRoot, 'package.json'), 'utf8'));
+    if (Array.isArray(pkg?.workspaces) && pkg.workspaces.length > 0) return true;
+    if (pkg?.workspaces && typeof pkg.workspaces === 'object' && Object.keys(pkg.workspaces).length > 0) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function dirHasJsTsSources(dirPath, maxDepth = 2) {
+  let st;
+  try {
+    st = fs.statSync(dirPath);
+  } catch {
+    return false;
+  }
+  if (!st.isDirectory()) return false;
+
+  const JS_TS_SRC_RE = /\.(?:js|mjs|cjs|jsx|ts|mts|cts|tsx)$/i;
+  function walk(cur, depth) {
+    let entries;
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || SKIP_SUBPROJECT_DIRS.has(entry.name)) continue;
+      const full = path.join(cur, entry.name);
+      if (entry.isFile() && JS_TS_SRC_RE.test(entry.name) && !VANILLA_IGNORED_FILE_RE.test(entry.name)) {
+        return true;
+      }
+      if (entry.isDirectory() && depth < maxDepth && !hasSubprojectBoundary(full)) {
+        if (walk(full, depth + 1)) return true;
+      }
+    }
+    return false;
+  }
+  return walk(dirPath, 0);
+}
+
+export function detectProjectStack(repoRoot, options = {}) {
   const absRoot = path.resolve(repoRoot);
   const hasTsConfig = fs.existsSync(path.join(absRoot, 'tsconfig.json'));
   const hasJsConfig = fs.existsSync(path.join(absRoot, 'jsconfig.json'));
@@ -401,6 +490,51 @@ export function detectProjectStack(repoRoot) {
   if (viteCfg) framework = 'vite';
   else if (nextCfg) framework = 'nextjs';
 
+  const explicitOverride =
+    normalizeAdapterOverride(options?.adapter) ||
+    normalizeAdapterOverride(process.env.SWARM_ADAPTER || process.env.SWARM_REPO_ADAPTER) ||
+    readRepoAdapterConfig(absRoot);
+
+  if (explicitOverride === 'python') {
+    const subprojects = findJsTsSubprojects(absRoot);
+    const pyGraph = scanPythonModuleGraph(absRoot) || { hasPython: false, fileCount: 0 };
+    return {
+      supported: true,
+      adapter: 'python',
+      language: 'python',
+      framework: detectPythonFramework(absRoot),
+      config_file:
+        pyCfg ||
+        (fs.existsSync(path.join(absRoot, 'conftest.py'))
+          ? 'conftest.py'
+          : pyGraph.sampleFile
+            ? `${pyGraph.sampleFile} (stdlib ast)`
+            : 'python (override)'),
+      vite_config: null,
+      subprojects,
+      adapter_override: 'python',
+    };
+  }
+
+  if (explicitOverride === 'ts-js-vite') {
+    return {
+      supported: true,
+      adapter: 'ts-js-vite',
+      language: hasTsConfig ? 'typescript' : 'javascript-jsx',
+      framework,
+      config_file: hasTsConfig
+        ? 'tsconfig.json'
+        : hasJsConfig
+          ? 'jsconfig.json'
+          : viteCfg ||
+            nextCfg ||
+            (hasPkgJson ? 'package.json (synthesized allowJs)' : 'synthesized allowJs (override)'),
+      vite_config: viteCfg,
+      subprojects: [],
+      adapter_override: 'ts-js-vite',
+    };
+  }
+
   if (hasTsConfig) {
     return {
       supported: true,
@@ -413,15 +547,50 @@ export function detectProjectStack(repoRoot) {
     };
   }
 
-  if (hasJsConfig || viteCfg || nextCfg || hasPkgJson) {
+  if (hasJsConfig || viteCfg || nextCfg) {
     return {
       supported: true,
       adapter: 'ts-js-vite',
       language: 'javascript-jsx',
       framework,
-      config_file: hasJsConfig
-        ? 'jsconfig.json'
-        : viteCfg || (hasPkgJson ? 'package.json (synthesized allowJs)' : nextCfg),
+      config_file: hasJsConfig ? 'jsconfig.json' : viteCfg || nextCfg,
+      vite_config: viteCfg,
+      subprojects: [],
+    };
+  }
+
+  if (hasPkgJson) {
+    const hasConftest = fs.existsSync(path.join(absRoot, 'conftest.py'));
+    const hasPytestIni = fs.existsSync(path.join(absRoot, 'pytest.ini'));
+    const hasDotPytestIni = fs.existsSync(path.join(absRoot, '.pytest.ini'));
+    const hasPyMarker = Boolean(pyCfg || hasConftest || hasPytestIni || hasDotPytestIni);
+    if (hasPyMarker) {
+      const pyGraph = scanPythonModuleGraph(absRoot) || { hasPython: false, fileCount: 0 };
+      if (pyGraph.hasPython) {
+        const isWorkspaceContainer = isJsWorkspaceContainer(absRoot);
+        const hasRootJsSrc = dirHasJsTsSources(path.join(absRoot, 'src'));
+        const vanillaCount = scanVanillaJsModuleGraph(absRoot).fileCount;
+        if (isWorkspaceContainer || (!hasRootJsSrc && pyGraph.fileCount > vanillaCount)) {
+          return {
+            supported: true,
+            adapter: 'python',
+            language: 'python',
+            framework: detectPythonFramework(absRoot),
+            config_file:
+              pyCfg || (hasConftest ? 'conftest.py' : hasPytestIni ? 'pytest.ini' : '.pytest.ini'),
+            vite_config: null,
+            subprojects: findJsTsSubprojects(absRoot),
+          };
+        }
+      }
+    }
+
+    return {
+      supported: true,
+      adapter: 'ts-js-vite',
+      language: 'javascript-jsx',
+      framework,
+      config_file: 'package.json (synthesized allowJs)',
       vite_config: viteCfg,
       subprojects: [],
     };

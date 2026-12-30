@@ -1,6 +1,7 @@
 // v1.7.0 First-class zero-pip native Python stdlib AST indexer, RAM overlay checker, and pytest/unittest staging runner.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { SWARM_ERROR_CODES, isDeleteTombstone, normalizeAndValidateOverlay } from './contracts.mjs';
 
@@ -146,9 +147,10 @@ export function findPythonExecutable(repoRoot = process.cwd()) {
  */
 export function scanPythonModuleGraph(dirPath, { maxDepth = 3, maxFiles = 50 } = {}) {
   const absDir = path.resolve(dirPath);
-  if (!fs.existsSync(absDir)) return { hasPython: false, fileCount: 0 };
+  if (!fs.existsSync(absDir)) return { hasPython: false, fileCount: 0, sampleFile: null };
 
   let count = 0;
+  let sampleFile = null;
   function walk(curDir, depth) {
     if (count >= maxFiles || depth > maxDepth) return;
     if (depth > 0) {
@@ -157,23 +159,27 @@ export function scanPythonModuleGraph(dirPath, { maxDepth = 3, maxFiles = 50 } =
     }
     let entries;
     try {
-      entries = fs.readdirSync(curDir, { withFileTypes: true });
+      entries = fs
+        .readdirSync(curDir, { withFileTypes: true })
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     } catch {
       return;
     }
     for (const entry of entries) {
       if (count >= maxFiles) return;
       if (shouldSkipDirName(entry.name)) continue;
+      const fullPath = path.join(curDir, entry.name);
       if (entry.isFile() && entry.name.endsWith('.py')) {
         count += 1;
+        if (!sampleFile) sampleFile = toPosix(path.relative(absDir, fullPath));
       } else if (entry.isDirectory() && depth < maxDepth) {
-        walk(path.join(curDir, entry.name), depth + 1);
+        walk(fullPath, depth + 1);
       }
     }
   }
 
   walk(absDir, 0);
-  return { hasPython: count > 0, fileCount: count };
+  return { hasPython: count > 0, fileCount: count, sampleFile };
 }
 
 const PY_INDEX_SCRIPT = String.raw`
@@ -1717,6 +1723,7 @@ export function discoverPythonTestFiles(rootDir) {
 function repoMentionsPytest(dirs) {
   for (const dir of dirs) {
     if (!dir || !fs.existsSync(dir)) continue;
+    if (fs.existsSync(path.join(dir, '.pytest_cache'))) return true;
     for (const marker of ['pytest.ini', '.pytest.ini', 'conftest.py', path.join('tests', 'conftest.py')]) {
       if (fs.existsSync(path.join(dir, marker))) return true;
     }
@@ -1741,6 +1748,59 @@ function repoMentionsPytest(dirs) {
   return false;
 }
 
+function buildPythonSearchBases(absRepo, absTarget = absRepo) {
+  const rawTmp = os.tmpdir();
+  let realTmp = rawTmp;
+  try {
+    realTmp = fs.realpathSync(rawTmp);
+  } catch {}
+  const stopAncestors = new Set(['/', rawTmp, realTmp, path.dirname(rawTmp), path.dirname(realTmp)]);
+  const home = os.homedir();
+  if (home) stopAncestors.add(home);
+
+  const bases = [];
+  const addBase = (p, isAncestor = false) => {
+    if (!p) return;
+    const resolved = path.resolve(p);
+    if (isAncestor) {
+      let realP = resolved;
+      try {
+        realP = fs.realpathSync(resolved);
+      } catch {}
+      if (stopAncestors.has(resolved) || stopAncestors.has(realP)) return;
+    }
+    if (!bases.includes(resolved)) bases.push(resolved);
+  };
+
+  addBase(absTarget, false);
+  if (absTarget.startsWith(absRepo + path.sep)) {
+    addBase(path.resolve(absTarget, '..'), true);
+  }
+  addBase(absRepo, false);
+  addBase(path.resolve(absRepo, '..'), true);
+  addBase(path.resolve(absRepo, '../..'), true);
+  return bases;
+}
+
+function hasPytestStyleTests(absTarget) {
+  const sample = discoverPythonTestFiles(absTarget).slice(0, 5);
+  for (const rel of sample) {
+    try {
+      const raw = fs.readFileSync(path.join(absTarget, rel), 'utf8');
+      if (/^\s*(?:import\s+pytest\b|from\s+pytest(?:\.[A-Za-z_]\w*)*\s+import\b)/m.test(raw)) {
+        return true;
+      }
+      if (
+        /^(?:async\s+)?def\s+test_[A-Za-z0-9_]*\s*\(/m.test(raw) &&
+        !/\bunittest\s*\.\s*TestCase\b|\bfrom\s+unittest\b[^\n]*\bTestCase\b/.test(raw)
+      ) {
+        return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+
 /**
  * Auto-detects `pytest` (virtualenv binary or `PATH` when configured) with zero-pip `unittest` fallback.
  */
@@ -1755,12 +1815,7 @@ export function detectPythonTestRunner(repoRoot, targetRoot = repoRoot) {
     return { kind: 'unittest', bin: pythonBin, extraArgs: [], projects: [] };
   }
 
-  const searchBases = [
-    absTarget,
-    absRepo,
-    path.resolve(absRepo, '..'),
-    path.resolve(absRepo, '../..'),
-  ];
+  const searchBases = buildPythonSearchBases(absRepo, absTarget);
   const pytestRelBins = [
     path.join('.venv', 'bin', 'pytest'),
     path.join('venv', 'bin', 'pytest'),
@@ -1777,19 +1832,31 @@ export function detectPythonTestRunner(repoRoot, targetRoot = repoRoot) {
     }
   }
 
-  if (explicit === 'pytest' || repoMentionsPytest([absTarget, absRepo])) {
+  const usesPytestStyle = hasPytestStyleTests(absTarget);
+  if (explicit === 'pytest' || repoMentionsPytest(searchBases) || usesPytestStyle) {
+    const isVenvPython = /(?:^|[\\/])\.?venv[\\/]/i.test(pythonBin);
+    if (isVenvPython) {
+      try {
+        const rVenvMod = spawnSync(pythonBin, ['-m', 'pytest', '--version'], { encoding: 'utf8', timeout: 5_000 });
+        if (!rVenvMod.error && rVenvMod.status === 0) {
+          return { kind: 'pytest', bin: pythonBin, extraArgs: ['-m', 'pytest'], projects: [] };
+        }
+      } catch {}
+    }
     try {
       const rPath = spawnSync('pytest', ['--version'], { encoding: 'utf8', timeout: 5_000 });
       if (!rPath.error && rPath.status === 0) {
         return { kind: 'pytest', bin: 'pytest', extraArgs: [], projects: [] };
       }
     } catch {}
-    try {
-      const rMod = spawnSync(pythonBin, ['-m', 'pytest', '--version'], { encoding: 'utf8', timeout: 5_000 });
-      if (!rMod.error && rMod.status === 0) {
-        return { kind: 'pytest', bin: pythonBin, extraArgs: ['-m', 'pytest'], projects: [] };
-      }
-    } catch {}
+    if (!isVenvPython) {
+      try {
+        const rMod = spawnSync(pythonBin, ['-m', 'pytest', '--version'], { encoding: 'utf8', timeout: 5_000 });
+        if (!rMod.error && rMod.status === 0) {
+          return { kind: 'pytest', bin: pythonBin, extraArgs: ['-m', 'pytest'], projects: [] };
+        }
+      } catch {}
+    }
   }
 
   return { kind: 'unittest', bin: pythonBin, extraArgs: [], projects: [] };

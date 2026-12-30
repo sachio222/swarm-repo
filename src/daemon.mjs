@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Resident TypeScript, JavaScript/JSX (Vite, Next.js & Vanilla ESM), and Python AST indexer,
-// virtual-filesystem RAM overlay checker, Air-Traffic Control Tower, and multi-session `tx_id` + sub-file shard transaction store (`swarm-repo` v1.7.4).
+// virtual-filesystem RAM overlay checker, Air-Traffic Control Tower, and multi-session `tx_id` + sub-file shard transaction store (`swarm-repo` v1.7.5).
 // Supports:
 //   - Standard `tsconfig.json` (including JSONC comments & `extends`)
 //   - Vite solution-style `tsconfig.json` (`"files": []`, `"references": [{ "path": "./tsconfig.app.json" }]`)
@@ -173,6 +173,48 @@ function fnv1aHex(text) {
   return (h >>> 0).toString(16).padStart(8, '0');
 }
 
+const AMBIENT_SHIM_NAMES = new Set([
+  '__swarm_node_test_ambient__.d.ts',
+  '__swarm_test_globals_ambient__.d.ts',
+]);
+
+function isGeneratedBuildCachePath(absPath) {
+  const normF = toPosix(absPath);
+  return normF.includes('/.next/') || normF.includes('/.turbo/') || normF.includes('/coverage/');
+}
+
+function matchesPathAlias(spec, pathsObj) {
+  if (!spec || !pathsObj || typeof pathsObj !== 'object') return false;
+  const clean = spec.replace(/\?.*$/, '');
+  for (const pat of Object.keys(pathsObj)) {
+    const star = pat.indexOf('*');
+    if (star >= 0) {
+      const pre = pat.slice(0, star);
+      const post = pat.slice(star + 1);
+      if (clean.startsWith(pre) && clean.endsWith(post) && clean.length >= pre.length + post.length) {
+        return true;
+      }
+    } else if (clean === pat) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function specMatchesAnyStem(spec, stemsSet) {
+  if (!spec || !stemsSet || stemsSet.size === 0) return false;
+  const clean = spec.replace(/\?.*$/, '');
+  const segs = clean.split('/');
+  const last = segs[segs.length - 1] || '';
+  const lastStem = last.replace(/(?:\.d)?\.[^.]+$/, '');
+  if (stemsSet.has(last) || stemsSet.has(lastStem)) return true;
+  if (segs.length >= 2) {
+    const prev = segs[segs.length - 2] || '';
+    if (stemsSet.has(prev)) return true;
+  }
+  return false;
+}
+
 function walkSourceFilesForSynthesizedConfig(repoRoot) {
   const out = [];
   const hasSrcDir = fs.existsSync(path.join(repoRoot, 'src')) && fs.statSync(path.join(repoRoot, 'src')).isDirectory();
@@ -222,6 +264,10 @@ export function createRepoDaemonEngine(realTsLib) {
   const repoDtsProgramCache = new Map();
   const repoCheckProgramCache = new Map();
   const repoFileDtsCache = new Map();
+  const repoDiskSfCache = new Map();
+  const repoModResCache = new Map();
+  const repoBaselineDiagCache = new Map();
+  const repoImportEdgesCache = new Map();
   const repoTxStore = new Map();
   const repoTxLoadedFromDisk = new Set();
   const TX_TTL_MS = 24 * 60 * 60 * 1000; // 24h durable session retention
@@ -800,7 +846,12 @@ export function createRepoDaemonEngine(realTsLib) {
       }
       const parsed = ts.parseJsonConfigFileContent(readRes.config, ts.sys, repoRoot, undefined, activeCfgPath);
       let mergedOptions = { ...parsed.options };
-      const fileSet = new Set(parsed.fileNames.map((f) => path.resolve(f)));
+      const fileSet = new Set();
+      for (const f of parsed.fileNames) {
+        const absF = path.resolve(f);
+        if (isGeneratedBuildCachePath(absF)) continue;
+        fileSet.add(absF);
+      }
       const configErrors = [...(parsed.errors || [])];
 
       // Support Vite solution-style root `tsconfig.json` (`"files": [], "references": [{ "path": "./tsconfig.app.json" }]`)
@@ -821,7 +872,11 @@ export function createRepoDaemonEngine(realTsLib) {
             undefined,
             refCfg
           );
-          for (const rf of refParsed.fileNames) fileSet.add(path.resolve(rf));
+          for (const rf of refParsed.fileNames) {
+            const absRf = path.resolve(rf);
+            if (isGeneratedBuildCachePath(absRf)) continue;
+            fileSet.add(absRf);
+          }
           // Adopt app config compilerOptions (e.g. `tsconfig.app.json` JSX & paths) as primary
           if (ref.path.includes('app') || Object.keys(mergedOptions.paths || {}).length === 0) {
             mergedOptions = { ...mergedOptions, ...refParsed.options };
@@ -941,9 +996,17 @@ export function createRepoDaemonEngine(realTsLib) {
     const origGetDirs = baseHost.getDirectories ? baseHost.getDirectories.bind(baseHost) : null;
     const origRealpath = baseHost.realpath ? baseHost.realpath.bind(baseHost) : null;
 
+    let perRepoSfCache = repoDiskSfCache.get(repoRoot);
+    if (!perRepoSfCache) {
+      perRepoSfCache = new Map();
+      repoDiskSfCache.set(repoRoot, perRepoSfCache);
+    }
+
     const overlayDirs = new Set();
+    let hasNodeModulesMutation = false;
     if (overlayMap && overlayMap.size > 0) {
       for (const absFile of overlayMap.keys()) {
+        if (toPosix(absFile).includes('/node_modules/')) hasNodeModulesMutation = true;
         let cur = path.dirname(absFile);
         while (cur && cur.length >= repoRoot.length && !overlayDirs.has(cur)) {
           overlayDirs.add(cur);
@@ -953,6 +1016,105 @@ export function createRepoDaemonEngine(realTsLib) {
         }
       }
     }
+    if (deletedAbsSet && deletedAbsSet.size > 0) {
+      for (const delFile of deletedAbsSet) {
+        if (toPosix(delFile).includes('/node_modules/')) hasNodeModulesMutation = true;
+      }
+    }
+
+    const statMtime = (p) => {
+      try {
+        return fs.statSync(p).mtimeMs;
+      } catch {
+        return 0;
+      }
+    };
+    const modResOptionsKey = JSON.stringify({
+      module: options.module ?? null,
+      moduleResolution: options.moduleResolution ?? null,
+      target: options.target ?? null,
+      jsx: options.jsx ?? null,
+      allowJs: Boolean(options.allowJs),
+      baseUrl: options.baseUrl ?? null,
+      paths: options.paths ?? null,
+      rootDirs: options.rootDirs ?? null,
+      typeRoots: options.typeRoots ?? null,
+      customConditions: options.customConditions ?? null,
+      resolvePackageJsonExports: options.resolvePackageJsonExports ?? null,
+      resolvePackageJsonImports: options.resolvePackageJsonImports ?? null,
+      resolveJsonModule: options.resolveJsonModule ?? null,
+      allowArbitraryExtensions: options.allowArbitraryExtensions ?? null,
+      allowImportingTsExtensions: options.allowImportingTsExtensions ?? null,
+      moduleSuffixes: options.moduleSuffixes ?? null,
+      preserveSymlinks: Boolean(options.preserveSymlinks),
+      pkgMtime: statMtime(path.join(repoRoot, 'package.json')),
+      tsCfgMtime: statMtime(path.join(repoRoot, 'tsconfig.json')) || statMtime(path.join(repoRoot, 'jsconfig.json')),
+    });
+    let modCacheEntry = repoModResCache.get(repoRoot);
+    if (!modCacheEntry || modCacheEntry.optionsKey !== modResOptionsKey) {
+      const canonicalFn = baseHost.getCanonicalFileName
+        ? (s) => baseHost.getCanonicalFileName(s)
+        : (s) => s;
+      modCacheEntry = {
+        cache: ts.createModuleResolutionCache(repoRoot, canonicalFn, options),
+        optionsKey: modResOptionsKey,
+      };
+      repoModResCache.set(repoRoot, modCacheEntry);
+    }
+    const modCache = modCacheEntry.cache;
+
+    const baseUrlSegCache = new Map();
+    const LOCAL_CHECK_EXTS = ['', '.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.d.ts', '.json'];
+    const mightResolveViaBaseUrl = (spec, effectiveOpts) => {
+      if (!effectiveOpts || !effectiveOpts.baseUrl) return false;
+      if (spec.startsWith('node:')) return false;
+      const clean = spec.replace(/\?.*$/, '');
+      const firstSeg = clean.split('/')[0];
+      if (!firstSeg || firstSeg === 'node_modules') return false;
+      const baseAbs = path.resolve(repoRoot, effectiveOpts.baseUrl);
+      const cacheKey = `${baseAbs}\0${firstSeg}`;
+      if (baseUrlSegCache.has(cacheKey)) return baseUrlSegCache.get(cacheKey);
+      const segAbs = path.join(baseAbs, firstSeg);
+      let localHit = overlayDirs.has(segAbs);
+      if (!localHit) {
+        for (const ext of LOCAL_CHECK_EXTS) {
+          const cand = segAbs + ext;
+          if (
+            (overlayMap && overlayMap.has(cand)) ||
+            (deletedAbsSet && deletedAbsSet.has(cand)) ||
+            fs.existsSync(cand)
+          ) {
+            localHit = true;
+            break;
+          }
+        }
+      }
+      baseUrlSegCache.set(cacheKey, localHit);
+      return localHit;
+    };
+
+    const canUseModCache = (spec, containingFile, effectiveOpts) => {
+      if (!spec || typeof spec !== 'string' || hasNodeModulesMutation) return false;
+      if (containingFile) {
+        const normContaining = toPosix(containingFile);
+        if (
+          normContaining.includes('/node_modules/') ||
+          path.resolve(containingFile).startsWith(defaultLibDir + path.sep)
+        ) {
+          return true;
+        }
+      }
+      if (
+        spec.startsWith('.') ||
+        spec.startsWith('/') ||
+        spec.startsWith('#') ||
+        matchesPathAlias(spec, effectiveOpts?.paths) ||
+        mightResolveViaBaseUrl(spec, effectiveOpts)
+      ) {
+        return false;
+      }
+      return true;
+    };
 
     baseHost.fileExists = (fileName) => {
       const resolved = path.resolve(repoRoot, fileName);
@@ -999,6 +1161,73 @@ export function createRepoDaemonEngine(realTsLib) {
       };
     }
 
+    baseHost.getModuleResolutionCache = () => modCache;
+
+    baseHost.resolveModuleNameLiterals = (
+      moduleLiterals,
+      containingFile,
+      redirectedReference,
+      compilerOptions,
+      containingSourceFile
+    ) => {
+      if (!Array.isArray(moduleLiterals) || moduleLiterals.length === 0) return [];
+      const effectiveOpts =
+        (redirectedReference && redirectedReference.commandLine && redirectedReference.commandLine.options) ||
+        compilerOptions ||
+        options;
+      const callOpts = compilerOptions || options;
+      const perFileSeen = new Map();
+      const out = new Array(moduleLiterals.length);
+      for (let i = 0; i < moduleLiterals.length; i++) {
+        const literal = moduleLiterals[i];
+        const spec = typeof literal === 'string' ? literal : literal.text;
+        const mode =
+          containingSourceFile &&
+          typeof literal === 'object' &&
+          literal !== null &&
+          typeof ts.getModeForUsageLocation === 'function'
+            ? ts.getModeForUsageLocation(containingSourceFile, literal, effectiveOpts)
+            : undefined;
+        const dedupKey = `${spec}\0${mode ?? ''}`;
+        let res = perFileSeen.get(dedupKey);
+        if (!res) {
+          const activeCache = canUseModCache(spec, containingFile, effectiveOpts) ? modCache : undefined;
+          res = ts.resolveModuleName(
+            spec,
+            containingFile,
+            callOpts,
+            baseHost,
+            activeCache,
+            redirectedReference,
+            mode
+          );
+          perFileSeen.set(dedupKey, res);
+        }
+        out[i] = res;
+      }
+      return out;
+    };
+
+    baseHost.resolveModuleNames = (
+      moduleNames,
+      containingFile,
+      _reusedNames,
+      redirectedReference,
+      compilerOptions
+    ) => {
+      if (!Array.isArray(moduleNames) || moduleNames.length === 0) return [];
+      const effectiveOpts =
+        (redirectedReference && redirectedReference.commandLine && redirectedReference.commandLine.options) ||
+        compilerOptions ||
+        options;
+      const callOpts = compilerOptions || options;
+      return moduleNames.map((spec) => {
+        const activeCache = canUseModCache(spec, containingFile, effectiveOpts) ? modCache : undefined;
+        const res = ts.resolveModuleName(spec, containingFile, callOpts, baseHost, activeCache, redirectedReference);
+        return res ? res.resolvedModule : undefined;
+      });
+    };
+
     baseHost.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {
       const resolved = path.resolve(repoRoot, fileName);
       if (deletedAbsSet && deletedAbsSet.has(resolved)) return undefined;
@@ -1006,7 +1235,7 @@ export function createRepoDaemonEngine(realTsLib) {
         const text = overlayMap.get(resolved);
         if (prevProgram && !shouldCreateNewSourceFile) {
           const prevSf = prevProgram.getSourceFile(fileName) || prevProgram.getSourceFile(resolved);
-          if (prevSf && prevSf.text === text) return prevSf;
+          if (prevSf && !prevSf.redirectInfo && prevSf.text === text) return prevSf;
         }
         return ts.createSourceFile(fileName, text, languageVersionOrOptions);
       }
@@ -1015,22 +1244,68 @@ export function createRepoDaemonEngine(realTsLib) {
         resolved.includes(`${path.sep}node_modules${path.sep}`);
       if (isImmutable && !shouldCreateNewSourceFile) {
         const hit = immutableAstCache.get(resolved);
-        if (hit) return hit;
+        if (hit) return hit.redirectInfo ? hit.redirectInfo.unredirected : hit;
         const sf = origGetSf(fileName, languageVersionOrOptions, onError, false);
-        if (sf) immutableAstCache.set(resolved, sf);
+        if (sf && !sf.redirectInfo) immutableAstCache.set(resolved, sf);
         return sf;
       }
+
+      let st;
+      try {
+        st = fs.statSync(resolved);
+      } catch {
+        return undefined;
+      }
+      if (!st.isFile()) return undefined;
+
+      const langKey =
+        typeof languageVersionOrOptions === 'object' && languageVersionOrOptions !== null
+          ? `${languageVersionOrOptions.languageVersion ?? ''}:${languageVersionOrOptions.impliedNodeFormat ?? ''}`
+          : String(languageVersionOrOptions ?? '');
+
+      if (!shouldCreateNewSourceFile) {
+        const cached = perRepoSfCache.get(resolved);
+        if (
+          cached &&
+          cached.mtimeMs === st.mtimeMs &&
+          cached.ctimeMs === st.ctimeMs &&
+          cached.ino === st.ino &&
+          cached.size === st.size &&
+          cached.languageVersion === langKey &&
+          (!cached.sf.fileName || cached.sf.fileName === fileName)
+        ) {
+          return cached.sf;
+        }
+      }
+
       let text;
       try {
         text = fs.readFileSync(resolved, 'utf8');
       } catch {
         return undefined;
       }
+      let sf = null;
       if (prevProgram && !shouldCreateNewSourceFile) {
         const prevSf = prevProgram.getSourceFile(fileName) || prevProgram.getSourceFile(resolved);
-        if (prevSf && prevSf.text === text) return prevSf;
+        if (prevSf && !prevSf.redirectInfo && prevSf.text === text && prevSf.fileName === fileName) {
+          sf = prevSf;
+        }
       }
-      return ts.createSourceFile(fileName, text, languageVersionOrOptions);
+      if (!sf) {
+        sf = ts.createSourceFile(fileName, text, languageVersionOrOptions);
+      }
+      if (!shouldCreateNewSourceFile && sf && !sf.redirectInfo) {
+        perRepoSfCache.set(resolved, {
+          mtimeMs: st.mtimeMs,
+          ctimeMs: st.ctimeMs,
+          ino: st.ino,
+          size: st.size,
+          text,
+          languageVersion: langKey,
+          sf,
+        });
+      }
+      return sf;
     };
 
     return baseHost;
@@ -1233,38 +1508,47 @@ export function createRepoDaemonEngine(realTsLib) {
     return null;
   }
 
-  function indexRepo(repoArg) {
+  function indexRepo(repoArg, { adapter = null } = {}) {
     const t0 = performance.now();
     const repoRoot = path.resolve(repoArg);
-    const stack = detectProjectStack(repoRoot);
+    const realRepo = fs.existsSync(repoRoot) ? fs.realpathSync(repoRoot) : repoRoot;
+    const stack = detectProjectStack(realRepo, { adapter });
     if (stack.adapter === 'python') return indexPythonRepo(repoRoot);
 
-    const { options, fileNames, synthesizedJsMode } = parseRepoConfig(repoRoot);
+    const { options, fileNames, synthesizedJsMode } = parseRepoConfig(realRepo);
     const dtsOpts = synthesizedJsMode
-      ? { ...options, noEmit: true }
+      ? { ...options, noEmit: true, skipLibCheck: true }
       : {
           ...options,
           noEmit: false,
           declaration: true,
           emitDeclarationOnly: true,
+          skipLibCheck: true,
         };
-    const prevProgram = repoDtsProgramCache.get(repoRoot);
-    const host = makeHost(repoRoot, dtsOpts, null, prevProgram);
+    const prevProgram = repoDtsProgramCache.get(realRepo);
+    const host = makeHost(realRepo, dtsOpts, null, prevProgram);
     const program = ts.createProgram(fileNames, dtsOpts, host, prevProgram);
-    repoDtsProgramCache.set(repoRoot, program);
+    repoDtsProgramCache.set(realRepo, program);
 
-    let perRepoCache = repoFileDtsCache.get(repoRoot);
+    let perRepoCache = repoFileDtsCache.get(realRepo);
     if (!perRepoCache) {
       perRepoCache = new Map();
-      repoFileDtsCache.set(repoRoot, perRepoCache);
+      repoFileDtsCache.set(realRepo, perRepoCache);
     }
 
     const files = {};
     for (const sf of program.getSourceFiles()) {
       const abs = path.resolve(sf.fileName);
-      if (!abs.startsWith(repoRoot + path.sep)) continue;
-      if (abs.includes(`${path.sep}node_modules${path.sep}`) || abs.includes(`${path.sep}dist${path.sep}`)) continue;
-      const rel = toPosix(path.relative(repoRoot, abs));
+      if (!abs.startsWith(realRepo + path.sep)) continue;
+      if (
+        abs.includes(`${path.sep}node_modules${path.sep}`) ||
+        abs.includes(`${path.sep}dist${path.sep}`) ||
+        abs.includes(`${path.sep}.next${path.sep}`) ||
+        abs.includes(`${path.sep}.turbo${path.sep}`) ||
+        abs.includes(`${path.sep}out${path.sep}`) ||
+        abs.includes(`${path.sep}coverage${path.sep}`)
+      ) continue;
+      const rel = toPosix(path.relative(realRepo, abs));
 
       const cached = perRepoCache.get(abs);
       if (cached && cached.text === sf.text) {
@@ -1286,9 +1570,9 @@ export function createRepoDaemonEngine(realTsLib) {
 
       const recordSpec = (spec, isTypeOnly = false) => {
         if (!spec || NON_CODE_ASSET_RE.test(spec)) return;
-        const rAbs = resolveLocalModuleInRepo(spec, abs, repoRoot, options, host);
+        const rAbs = resolveLocalModuleInRepo(spec, abs, realRepo, options, host);
         if (rAbs) {
-          const resolvedRel = toPosix(path.relative(repoRoot, rAbs));
+          const resolvedRel = toPosix(path.relative(realRepo, rAbs));
           if (!localImports.includes(resolvedRel)) localImports.push(resolvedRel);
           if (!isTypeOnly && !runtimeImports.includes(resolvedRel)) runtimeImports.push(resolvedRel);
         } else if (!spec.startsWith('.') && !externalImports.includes(spec)) {
@@ -1572,11 +1856,104 @@ declare const jest: Record<string, any>;
     return false;
   }
 
-  function checkOverlay(repoArg, overlayObj) {
+  const GLOBAL_AUGMENT_RE = /\bdeclare\s+(?:global|module|namespace)\b/;
+  const CONFIG_JSON_REL_RE = /(?:^|\/)(?:tsconfig|jsconfig)[^/]*\.json$/i;
+  const AMBIENT_DTS_REL_RE = /\.d\.[cm]?ts$/i;
+  const MODULE_SYNTAX_GUARD_RE =
+    /(?:^|\n)\s*(?:import\b|export\b)|(?:\bmodule\.exports\b|\bexports\.[A-Za-z_$])/;
+
+  function computeRepoDiskSignature(realRepo, fileNames, extraTrackedAbs = null) {
+    const hash = crypto.createHash('sha1');
+    hash.update(hasTypesNode(realRepo) ? 'tn:1\n' : 'tn:0\n');
+    const cfgNames = [
+      'tsconfig.json',
+      'jsconfig.json',
+      'package.json',
+      'vite.config.ts',
+      'vite.config.mts',
+      'vite.config.js',
+      'vite.config.mjs',
+    ];
+    for (const cfg of cfgNames) {
+      const p = path.join(realRepo, cfg);
+      try {
+        const st = fs.statSync(p);
+        hash.update(`cfg:${cfg}:${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}\n`);
+      } catch {
+        hash.update(`cfg:${cfg}:0\n`);
+      }
+    }
+    const unionSet = new Set();
+    for (const f of fileNames) unionSet.add(path.resolve(f));
+    if (Array.isArray(extraTrackedAbs)) {
+      for (const ef of extraTrackedAbs) unionSet.add(path.resolve(ef));
+    }
+    const sortedFiles = Array.from(unionSet).sort();
+    hash.update(`count:${sortedFiles.length}\n`);
+    for (const absF of sortedFiles) {
+      try {
+        const st = fs.statSync(absF);
+        hash.update(`${absF}:${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}\n`);
+      } catch {
+        hash.update(`${absF}:missing\n`);
+      }
+    }
+    return hash.digest('hex');
+  }
+
+  function isGlobalAffectingOverlay(realRepo, normalizedOverlay, program, prevProgram) {
+    const perRepoDiskSf = repoDiskSfCache.get(realRepo);
+    for (const [rel, content] of Object.entries(normalizedOverlay)) {
+      if (AMBIENT_DTS_REL_RE.test(rel) || CONFIG_JSON_REL_RE.test(rel) || /(?:^|\/)package\.json$/i.test(rel)) {
+        return true;
+      }
+      if (typeof content === 'string' && GLOBAL_AUGMENT_RE.test(content)) {
+        return true;
+      }
+      const abs = path.resolve(realRepo, rel);
+      const curSf = program.getSourceFile(abs);
+      if (curSf) {
+        if (
+          (Array.isArray(curSf.ambientModuleNames) && curSf.ambientModuleNames.length > 0) ||
+          (Array.isArray(curSf.moduleAugmentations) && curSf.moduleAugmentations.length > 0)
+        ) {
+          return true;
+        }
+        if (CODE_EXT_RE.test(rel) && !curSf.externalModuleIndicator) {
+          return true;
+        }
+      }
+      const oldSf = (prevProgram && prevProgram.getSourceFile(abs)) || perRepoDiskSf?.get(abs)?.sf || null;
+      if (oldSf) {
+        if (GLOBAL_AUGMENT_RE.test(oldSf.text)) return true;
+        if (
+          (Array.isArray(oldSf.ambientModuleNames) && oldSf.ambientModuleNames.length > 0) ||
+          (Array.isArray(oldSf.moduleAugmentations) && oldSf.moduleAugmentations.length > 0)
+        ) {
+          return true;
+        }
+        if (CODE_EXT_RE.test(rel) && !oldSf.externalModuleIndicator) {
+          return true;
+        }
+      } else if (content === null && CODE_EXT_RE.test(rel)) {
+        try {
+          if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+            const rawOld = fs.readFileSync(abs, 'utf8');
+            if (GLOBAL_AUGMENT_RE.test(rawOld) || !MODULE_SYNTAX_GUARD_RE.test(rawOld)) {
+              return true;
+            }
+          }
+        } catch {}
+      }
+    }
+    return false;
+  }
+
+  function checkOverlay(repoArg, overlayObj, { adapter = null } = {}) {
     const t0 = performance.now();
     const repoRoot = path.resolve(repoArg);
     const realRepo = fs.existsSync(repoRoot) ? fs.realpathSync(repoRoot) : repoRoot;
-    const stack = detectProjectStack(realRepo);
+    const stack = detectProjectStack(realRepo, { adapter });
     if (stack.adapter === 'python') return checkPythonOverlay(realRepo, overlayObj);
 
     const val = normalizeAndValidateOverlay(realRepo, overlayObj);
@@ -1588,6 +1965,10 @@ declare const jest: Record<string, any>;
         downstream_errors: [],
       };
     }
+
+    const userOverlayKeys = Object.keys(val.normalized);
+    const userOverlayCount = userOverlayKeys.length;
+    const isBaselineCheck = userOverlayCount === 0;
 
     const overlayMap = new Map();
     const overlayAbsSet = new Set();
@@ -1607,7 +1988,28 @@ declare const jest: Record<string, any>;
       Array.from(overlayAbsSet),
       deletedAbsSet
     );
-    const checkOpts = { ...options, noEmit: true };
+
+    if (isBaselineCheck) {
+      const prevBaseline = repoBaselineDiagCache.get(realRepo);
+      if (prevBaseline) {
+        const curSig = computeRepoDiskSignature(realRepo, fileNames, prevBaseline.trackedRepoFiles);
+        if (prevBaseline.sig === curSig) {
+          const ovErrs = prevBaseline.overlay_errors.map((e) => ({ ...e }));
+          const dsErrs = prevBaseline.downstream_errors.map((e) => ({ ...e }));
+          const cachedOk = ovErrs.length === 0 && dsErrs.length === 0;
+          return {
+            ok: cachedOk,
+            error_code: cachedOk ? null : SWARM_ERROR_CODES.TYPECHECK_FAILED,
+            synthesized_js_mode: prevBaseline.synthesized_js_mode,
+            elapsed_ms: Math.round((performance.now() - t0) * 10) / 10,
+            overlay_errors: ovErrs,
+            downstream_errors: dsErrs,
+          };
+        }
+      }
+    }
+
+    const checkOpts = { ...options, noEmit: true, skipLibCheck: true };
     const effectiveFileNames = [...fileNames];
     if (!synthesizedJsMode && !hasTypesNode(realRepo)) {
       const ambientAbs = path.join(realRepo, '__swarm_node_test_ambient__.d.ts');
@@ -1633,16 +2035,18 @@ declare const jest: Record<string, any>;
         }
       }
     }
-    const prevProgram = repoCheckProgramCache.get(realRepo);
+    const prevProgram = repoCheckProgramCache.get(realRepo) || repoDtsProgramCache.get(realRepo);
     const host = makeHost(realRepo, checkOpts, overlayMap, prevProgram, deletedAbsSet);
     const program = ts.createProgram(effectiveFileNames, checkOpts, host, prevProgram);
-    if (overlayAbsSet.size === 0 && deletedAbsSet.size === 0) {
+    if (isBaselineCheck || !repoCheckProgramCache.has(realRepo)) {
       repoCheckProgramCache.set(realRepo, program);
     }
 
     const overlayErrors = [];
     const downstreamErrors = [];
+    const errorFileAbsSet = new Set();
     const pushDiag = (absFile, line, msg) => {
+      errorFileAbsSet.add(absFile);
       const rel = toPosix(path.relative(realRepo, absFile));
       const item = { file: rel, line, msg };
       if (overlayAbsSet.has(absFile)) overlayErrors.push(item);
@@ -1650,8 +2054,250 @@ declare const jest: Record<string, any>;
     };
 
     if (!synthesizedJsMode) {
-      // Full TypeScript semantic + syntactic diagnostics
-      const allDiags = [...configErrors, ...ts.getPreEmitDiagnostics(program)];
+      let allDiags;
+      const runFullDiagnostics =
+        isBaselineCheck || isGlobalAffectingOverlay(realRepo, val.normalized, program, prevProgram);
+
+      if (runFullDiagnostics) {
+        allDiags = [...configErrors, ...ts.getPreEmitDiagnostics(program)];
+      } else {
+        // Scoped transitive reverse-importer semantic diagnostics for non-empty encapsulated module overlays
+        const pathsKey = JSON.stringify({
+          baseUrl: checkOpts.baseUrl ?? null,
+          paths: checkOpts.paths ?? null,
+        });
+        let edgesState = repoImportEdgesCache.get(realRepo);
+        if (!edgesState || edgesState.pathsKey !== pathsKey) {
+          edgesState = { pathsKey, entries: new Map() };
+          repoImportEdgesCache.set(realRepo, edgesState);
+        }
+
+        const perRepoDiskSf = repoDiskSfCache.get(realRepo);
+        const newOverlayStems = new Set();
+        for (const ovAbs of overlayAbsSet) {
+          if (!perRepoDiskSf?.has(ovAbs) && !fs.existsSync(ovAbs)) {
+            const baseName = path.basename(ovAbs);
+            const stem = baseName.replace(/(?:\.d)?\.[^.]+$/, '');
+            if (stem) newOverlayStems.add(stem);
+            if (baseName) newOverlayStems.add(baseName);
+            if (stem === 'index') {
+              const parentName = path.basename(path.dirname(ovAbs));
+              if (parentName) newOverlayStems.add(parentName);
+            }
+          }
+        }
+
+        const diskPlusOverlayHost =
+          deletedAbsSet.size > 0
+            ? {
+                ...host,
+                fileExists: (f) => {
+                  const r = path.resolve(realRepo, f);
+                  if (overlayMap.has(r)) return true;
+                  return ts.sys.fileExists(r) || ts.sys.fileExists(f);
+                },
+              }
+            : host;
+
+        const reverseGraph = new Map();
+        const hasGetResolvedModule = typeof program.getResolvedModule === 'function';
+
+        for (const sf of program.getSourceFiles()) {
+          const abs = path.resolve(sf.fileName);
+          if (!abs.startsWith(realRepo + path.sep)) continue;
+          if (abs.includes(`${path.sep}node_modules${path.sep}`)) continue;
+          if (AMBIENT_SHIM_NAMES.has(path.basename(abs))) continue;
+
+          let edgeEntry = edgesState.entries.get(abs);
+          const mustRecompute =
+            !edgeEntry ||
+            edgeEntry.text !== sf.text ||
+            (overlayAbsSet.size > 0 && edgeEntry.hasUnresolvedLocal) ||
+            (newOverlayStems.size > 0 && edgeEntry.specs.some((sp) => specMatchesAnyStem(sp, newOverlayStems)));
+
+          if (mustRecompute) {
+            const specs = [];
+            const depsSet = new Set();
+            let hasUnresolvedLocal = false;
+
+            if (hasGetResolvedModule && Array.isArray(sf.imports)) {
+              for (const imp of sf.imports) {
+                const spec = imp?.text;
+                if (!spec) continue;
+                specs.push(spec);
+                const mode =
+                  typeof ts.getModeForUsageLocation === 'function'
+                    ? ts.getModeForUsageLocation(sf, imp, checkOpts)
+                    : undefined;
+                const res = program.getResolvedModule(sf, spec, mode);
+                const rfn = res?.resolvedModule?.resolvedFileName;
+                if (rfn) {
+                  const rAbs = path.resolve(rfn);
+                  if (
+                    rAbs.startsWith(realRepo + path.sep) &&
+                    !rAbs.includes(`${path.sep}node_modules${path.sep}`)
+                  ) {
+                    depsSet.add(rAbs);
+                  }
+                } else {
+                  let matchedDeleted = false;
+                  if (deletedAbsSet.size > 0 && Array.isArray(res?.failedLookupLocations)) {
+                    for (const loc of res.failedLookupLocations) {
+                      const locAbs = path.resolve(loc);
+                      if (deletedAbsSet.has(locAbs)) {
+                        depsSet.add(locAbs);
+                        matchedDeleted = true;
+                      }
+                    }
+                  }
+                  const looksLocal =
+                    spec.startsWith('.') ||
+                    spec.startsWith('/') ||
+                    spec.startsWith('#') ||
+                    matchesPathAlias(spec, checkOpts.paths);
+                  if (!matchedDeleted && deletedAbsSet.size > 0 && (looksLocal || checkOpts.baseUrl)) {
+                    const delCand = resolveLocalModuleInRepo(spec, abs, realRepo, checkOpts, diskPlusOverlayHost);
+                    if (delCand && deletedAbsSet.has(path.resolve(delCand))) {
+                      depsSet.add(path.resolve(delCand));
+                      matchedDeleted = true;
+                    }
+                  }
+                  if (!matchedDeleted && (looksLocal || checkOpts.baseUrl)) {
+                    hasUnresolvedLocal = true;
+                  }
+                }
+              }
+            } else {
+              const scanSpec = (spec) => {
+                if (!spec) return;
+                specs.push(spec);
+                const looksLocal =
+                  spec.startsWith('.') ||
+                  spec.startsWith('/') ||
+                  spec.startsWith('#') ||
+                  matchesPathAlias(spec, checkOpts.paths);
+                if (!looksLocal && !checkOpts.baseUrl) return;
+                const rAbs = resolveLocalModuleInRepo(spec, abs, realRepo, checkOpts, diskPlusOverlayHost);
+                if (rAbs) depsSet.add(path.resolve(rAbs));
+                else hasUnresolvedLocal = true;
+              };
+              for (const stmt of sf.statements) {
+                if (
+                  (ts.isImportDeclaration(stmt) || ts.isExportDeclaration(stmt)) &&
+                  stmt.moduleSpecifier &&
+                  ts.isStringLiteral(stmt.moduleSpecifier)
+                ) {
+                  scanSpec(stmt.moduleSpecifier.text);
+                } else if (
+                  ts.isImportEqualsDeclaration(stmt) &&
+                  stmt.moduleReference &&
+                  ts.isExternalModuleReference(stmt.moduleReference) &&
+                  stmt.moduleReference.expression &&
+                  ts.isStringLiteral(stmt.moduleReference.expression)
+                ) {
+                  scanSpec(stmt.moduleReference.expression.text);
+                }
+              }
+              if (sf.text.includes('require(') || sf.text.includes('import(')) {
+                const dynRe = /\b(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+                let dm;
+                while ((dm = dynRe.exec(sf.text)) !== null) {
+                  scanSpec(dm[1]);
+                }
+              }
+            }
+
+            if (Array.isArray(sf.referencedFiles)) {
+              for (const rf of sf.referencedFiles) {
+                if (rf?.fileName) {
+                  depsSet.add(path.resolve(path.dirname(abs), rf.fileName));
+                }
+              }
+            }
+
+            edgeEntry = {
+              text: sf.text,
+              specs,
+              deps: Array.from(depsSet),
+              hasUnresolvedLocal,
+            };
+            edgesState.entries.set(abs, edgeEntry);
+          }
+
+          for (const depAbs of edgeEntry.deps) {
+            let set = reverseGraph.get(depAbs);
+            if (!set) {
+              set = new Set();
+              reverseGraph.set(depAbs, set);
+            }
+            set.add(abs);
+          }
+        }
+
+        const affectedAbsSet = new Set();
+        const queue = [];
+        const visited = new Set();
+        for (const ovAbs of overlayAbsSet) {
+          affectedAbsSet.add(ovAbs);
+          if (!visited.has(ovAbs)) {
+            visited.add(ovAbs);
+            queue.push(ovAbs);
+          }
+        }
+        for (const delAbs of deletedAbsSet) {
+          if (!visited.has(delAbs)) {
+            visited.add(delAbs);
+            queue.push(delAbs);
+          }
+        }
+        while (queue.length > 0) {
+          const cur = queue.shift();
+          const callers = reverseGraph.get(cur);
+          if (!callers) continue;
+          for (const callerAbs of callers) {
+            if (!visited.has(callerAbs)) {
+              visited.add(callerAbs);
+              if (!deletedAbsSet.has(callerAbs)) {
+                affectedAbsSet.add(callerAbs);
+              }
+              queue.push(callerAbs);
+            }
+          }
+        }
+
+        const baselineCached = repoBaselineDiagCache.get(realRepo);
+        if (baselineCached && baselineCached.errorFileAbsSet) {
+          for (const errAbs of baselineCached.errorFileAbsSet) {
+            if (!deletedAbsSet.has(errAbs) && program.getSourceFile(errAbs)) {
+              affectedAbsSet.add(errAbs);
+            }
+          }
+        }
+
+        const rawDiags = [
+          ...configErrors,
+          ...program.getOptionsDiagnostics(),
+          ...program.getGlobalDiagnostics(),
+        ];
+        const wantDeclDiags = Boolean(
+          (checkOpts.isolatedDeclarations || checkOpts.declaration || checkOpts.composite) &&
+            typeof program.getDeclarationDiagnostics === 'function'
+        );
+        for (const abs of affectedAbsSet) {
+          const sf = program.getSourceFile(abs);
+          if (!sf) continue;
+          rawDiags.push(...program.getSyntacticDiagnostics(sf));
+          rawDiags.push(...program.getSemanticDiagnostics(sf));
+          if (wantDeclDiags && !sf.isDeclarationFile) {
+            rawDiags.push(...program.getDeclarationDiagnostics(sf));
+          }
+        }
+        allDiags =
+          typeof ts.sortAndDeduplicateDiagnostics === 'function'
+            ? ts.sortAndDeduplicateDiagnostics(rawDiags)
+            : rawDiags;
+      }
+
       for (const d of allDiags) {
         if (d.category !== ts.DiagnosticCategory.Error) continue;
         const msg = `TS${d.code}: ${ts.flattenDiagnosticMessageText(d.messageText, ' ')}`;
@@ -1753,7 +2399,34 @@ declare const jest: Record<string, any>;
           }
         }
 
-        if (sf.text.includes('require(')) {
+        if (Array.isArray(sf.imports)) {
+          for (const imp of sf.imports) {
+            const isReqCall = Boolean(
+              imp?.parent &&
+                ts.isCallExpression(imp.parent) &&
+                ts.isIdentifier(imp.parent.expression) &&
+                imp.parent.expression.text === 'require'
+            );
+            if (!isReqCall) continue;
+            const spec = imp.text;
+            if (!spec || (!spec.startsWith('.') && !isAliasedSpec(spec))) continue;
+            if (NON_CODE_ASSET_RE.test(spec)) continue;
+            const line = sf.getLineAndCharacterOfPosition(imp.getStart(sf)).line + 1;
+            const targetAbs = resolveLocalModuleInRepo(spec, abs, realRepo, checkOpts, host);
+            if (!targetAbs) {
+              pushDiag(abs, line, `TS2307: Cannot find module '${spec}'.`);
+              continue;
+            }
+            const expInfo = getExportsForAbs(targetAbs);
+            if (expInfo && !expInfo.isCommonJs && !expInfo.hasWildcard && !expInfo.names.has('default')) {
+              pushDiag(
+                abs,
+                line,
+                `TS2613: Module '${spec}' has no CommonJS or default export for require('${spec}').`
+              );
+            }
+          }
+        } else if (sf.text.includes('require(')) {
           const reqRe = /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
           let rm;
           while ((rm = reqRe.exec(sf.text)) !== null) {
@@ -1777,6 +2450,30 @@ declare const jest: Record<string, any>;
           }
         }
       }
+    }
+
+    if (isBaselineCheck) {
+      const trackedSet = new Set(fileNames.map((f) => path.resolve(f)));
+      for (const sf of program.getSourceFiles()) {
+        const abs = path.resolve(sf.fileName);
+        if (
+          abs.startsWith(realRepo + path.sep) &&
+          !abs.includes(`${path.sep}node_modules${path.sep}`) &&
+          !AMBIENT_SHIM_NAMES.has(path.basename(abs))
+        ) {
+          trackedSet.add(abs);
+        }
+      }
+      const trackedRepoFiles = Array.from(trackedSet).sort();
+      const finalSig = computeRepoDiskSignature(realRepo, fileNames, trackedRepoFiles);
+      repoBaselineDiagCache.set(realRepo, {
+        sig: finalSig,
+        overlay_errors: overlayErrors.map((e) => ({ ...e })),
+        downstream_errors: downstreamErrors.map((e) => ({ ...e })),
+        synthesized_js_mode: synthesizedJsMode,
+        errorFileAbsSet,
+        trackedRepoFiles,
+      });
     }
 
     const ok = overlayErrors.length === 0 && downstreamErrors.length === 0;
@@ -2123,7 +2820,15 @@ declare const jest: Record<string, any>;
     txId,
     overlayObj,
     check = true,
-    { expectedVersion = null, owner = null, ownerPid = null, intent = null, allowSharedTx = false, leaseTtlMs = null } = {}
+    {
+      expectedVersion = null,
+      owner = null,
+      ownerPid = null,
+      intent = null,
+      allowSharedTx = false,
+      leaseTtlMs = null,
+      adapter = null,
+    } = {}
   ) {
     const t0 = performance.now();
     const rawRepo = path.resolve(repoArg);
@@ -2203,7 +2908,7 @@ declare const jest: Record<string, any>;
 
     let checkRes = { ok: true, overlay_errors: [], downstream_errors: [], elapsed_ms: 0 };
     if (check) {
-      checkRes = checkOverlay(repoRoot, mergedOverlay);
+      checkRes = checkOverlay(repoRoot, mergedOverlay, { adapter });
     }
 
     entry.state = checkRes.ok ? 'VERIFIED' : 'OPEN';
@@ -2260,6 +2965,7 @@ declare const jest: Record<string, any>;
       intent = null,
       allowSharedTx = false,
       leaseTtlMs = null,
+      adapter = null,
     } = {}
   ) {
     const t0 = performance.now();
@@ -2390,7 +3096,7 @@ declare const jest: Record<string, any>;
 
     let checkRes = { ok: true, overlay_errors: [], downstream_errors: [], elapsed_ms: 0 };
     if (check !== false) {
-      checkRes = checkOverlay(repoRoot, mergedOverlay);
+      checkRes = checkOverlay(repoRoot, mergedOverlay, { adapter });
     }
 
     entry.state = checkRes.ok ? 'VERIFIED' : 'OPEN';
@@ -2455,6 +3161,7 @@ declare const jest: Record<string, any>;
       owner = null,
       ownerPid = null,
       allowSharedTx = false,
+      adapter = null,
     } = {}
   ) {
     const t0 = performance.now();
@@ -2756,7 +3463,7 @@ declare const jest: Record<string, any>;
 
     let checkRes = { ok: true, overlay_errors: [], downstream_errors: [], elapsed_ms: 0 };
     if (check !== false && entry.files.size > 0) {
-      checkRes = checkOverlay(repoRoot, mergedOverlay);
+      checkRes = checkOverlay(repoRoot, mergedOverlay, { adapter });
     }
 
     entry.state = entry.files.size === 0 ? 'OPEN' : checkRes.ok ? 'VERIFIED' : 'OPEN';
@@ -2948,7 +3655,8 @@ declare const jest: Record<string, any>;
     };
   }
 
-  function txCompose(repoArg, txIds = null) {
+  function txCompose(repoArg, txIds = null, { adapter = null } = {}) {
+    void adapter;
     const t0 = performance.now();
     const rawRepo = path.resolve(repoArg);
     const repoRoot = fs.existsSync(rawRepo) ? fs.realpathSync(rawRepo) : rawRepo;
@@ -3130,12 +3838,20 @@ export async function startDaemonServer(realTsLib, sockPath) {
   const server = net.createServer((conn) => {
     resetIdle();
     let buf = '';
+    const safeWrite = (text) => {
+      if (!conn.destroyed && conn.writable) {
+        try {
+          conn.write(text);
+        } catch {}
+      }
+    };
+    conn.on('error', () => {});
     conn.setEncoding('utf8');
     conn.on('data', (chunk) => {
       buf += chunk;
       if (Buffer.byteLength(buf, 'utf8') > MAX_RPC_FRAME_BYTES) {
         buf = '';
-        conn.write(
+        safeWrite(
           JSON.stringify({
             ok: false,
             error_code: SWARM_ERROR_CODES.PAYLOAD_TOO_LARGE,
@@ -3155,8 +3871,9 @@ export async function startDaemonServer(realTsLib, sockPath) {
         try {
           const req = JSON.parse(line);
           if (req.op === 'ping') resp = { ok: true, pong: true, pid: process.pid };
-          else if (req.op === 'index') resp = engine.indexRepo(req.repo);
-          else if (req.op === 'check_overlay') resp = engine.checkOverlay(req.repo, req.overlay || {});
+          else if (req.op === 'index') resp = engine.indexRepo(req.repo, { adapter: req.adapter || null });
+          else if (req.op === 'check_overlay')
+            resp = engine.checkOverlay(req.repo, req.overlay || {}, { adapter: req.adapter || null });
           else if (req.op === 'tx_claim')
             resp = engine.txClaim(req.repo, req.tx_id, {
               files: req.files || [],
@@ -3175,6 +3892,7 @@ export async function startDaemonServer(realTsLib, sockPath) {
               intent: req.intent ?? null,
               allowSharedTx: Boolean(req.allow_shared_tx ?? req.allowSharedTx ?? false),
               leaseTtlMs: req.lease_ttl_ms ?? req.leaseTtlMs ?? null,
+              adapter: req.adapter || null,
             });
           else if (req.op === 'tx_shard')
             resp = engine.txShard(req.repo, req.tx_id, {
@@ -3189,6 +3907,7 @@ export async function startDaemonServer(realTsLib, sockPath) {
               intent: req.intent ?? null,
               allowSharedTx: Boolean(req.allow_shared_tx ?? req.allowSharedTx ?? false),
               leaseTtlMs: req.lease_ttl_ms ?? req.leaseTtlMs ?? null,
+              adapter: req.adapter || null,
             });
           else if (req.op === 'tx_rollback')
             resp = engine.txRollback(req.repo, req.tx_id, {
@@ -3201,6 +3920,7 @@ export async function startDaemonServer(realTsLib, sockPath) {
               owner: req.owner ?? null,
               ownerPid: req.owner_pid ?? req.ownerPid ?? null,
               allowSharedTx: Boolean(req.allow_shared_tx ?? req.allowSharedTx ?? false),
+              adapter: req.adapter || null,
             });
           else if (req.op === 'tx_get') resp = engine.txGet(req.repo, req.tx_id);
           else if (req.op === 'tx_list')
@@ -3213,7 +3933,8 @@ export async function startDaemonServer(realTsLib, sockPath) {
               forceAll: Boolean(req.force_all ?? req.forceAll ?? false),
               respectActiveOwners: Boolean(req.respect_active_owners ?? req.respectActiveOwners ?? false),
             });
-          else if (req.op === 'tx_compose') resp = engine.txCompose(req.repo, req.tx_ids || null);
+          else if (req.op === 'tx_compose')
+            resp = engine.txCompose(req.repo, req.tx_ids || null, { adapter: req.adapter || null });
           else resp = { ok: false, error: `unknown op: ${req.op}` };
         } catch (err) {
           resp = { ok: false, error: String(err && err.message ? err.message : err) };
@@ -3221,7 +3942,7 @@ export async function startDaemonServer(realTsLib, sockPath) {
           inFlightCount = Math.max(0, inFlightCount - 1);
           resetIdle();
         }
-        conn.write(JSON.stringify(resp) + '\n');
+        safeWrite(JSON.stringify(resp) + '\n');
       }
     });
   });
@@ -3274,7 +3995,7 @@ export async function startDaemonServer(realTsLib, sockPath) {
   return server;
 }
 
-function sendRpcOnce(sockPath, payload, timeoutMs = 90_000) {
+function sendRpcOnce(sockPath, payload, timeoutMs = 180_000) {
   return new Promise((resolve, reject) => {
     const client = net.createConnection(sockPath);
     let buf = '';

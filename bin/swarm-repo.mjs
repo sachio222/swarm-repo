@@ -8,14 +8,14 @@ import { initRepository } from '../src/init.mjs';
 import { startMcpStdioServer } from '../src/mcp.mjs';
 import { runNanobotWaves, runShardedMap } from '../src/runner.mjs';
 
-const HELP_TEXT = `swarm-repo v1.7.4 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot engine
+const HELP_TEXT = `swarm-repo v1.7.5 - Zero-worktree parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python nanobot engine
 
 Commands:
-  swarm-repo doctor [repo] [--smoke] [--project NAME] [--test-timeout SEC] [--owner NAME] [--json]
+  swarm-repo doctor [repo] [--smoke] [--adapter python|ts-js-vite] [--project NAME] [--test-timeout SEC] [--owner NAME] [--json]
       Verifies Node/Python runtime, tsconfig or zero-config ESM/Vite/Python graph, baseline health, and
       auto-detected Vitest/Jest/node:test/pytest/unittest runner in <200 ms before spending model tokens.
 
-  swarm-repo init [repo] [--portable] [--cursor] [--vscode] [--no-mcp]
+  swarm-repo init [repo] [--portable] [--adapter python|ts-js-vite] [--cursor] [--vscode] [--no-mcp]
       Warms the RAM AST daemon and installs .agents/skills/swarm-repo/SKILL.md + portable .mcp.json
       so coding agents run parallel waves and keyed shards in memory instead of spawning git worktrees.
 
@@ -35,14 +35,14 @@ Commands:
       Fans out parallel structured-JSON workers across --items, accumulates all keyed shards in RAM via
       txShard, runs one whole-repo type/syntax check (+ optional URL check), and promotes when --apply is set.
 
-  swarm-repo mcp [--repo .]
+  swarm-repo mcp [--repo .] [--adapter python|ts-js-vite]
       Starts the stdio Model Context Protocol server so logged-in IDE/CLI agents share in-memory
       tx_id overlays, flight-plan claims, keyed shards, blast-radius checks, and 1-hop AST slices with zero API-key setup.
 
-  swarm-repo ticket-slice <repo> <ticket.md-or-text> [--owner NAME]
+  swarm-repo ticket-slice <repo> <ticket.md-or-text> [--adapter python|ts-js-vite] [--owner NAME]
       Extracts only the 1-hop .d.ts/.pyi neighborhood referenced by a task (~90% smaller on 200+ file repos).
 
-  swarm-repo slice <repo> <target1> [target2 ...] [--tx ID] [--owner NAME]
+  swarm-repo slice <repo> <target1> [target2 ...] [--tx ID] [--adapter python|ts-js-vite] [--owner NAME]
       Builds the minimal 2-4 file .d.ts/.pyi + stub slice for one nanobot builder or test writer.
 
   swarm-repo check <repo> <overlay.json-or-inline-json> [--tx ID|auto] [--owner NAME] [--intent TEXT] [--shared-tx]
@@ -107,6 +107,7 @@ function parseFlags(argv) {
     'apply',
     'shared-tx',
     'all',
+    'version',
   ]);
   const LIST_KEYS = new Set([
     'project',
@@ -427,7 +428,15 @@ function isExistingDirectory(arg) {
 }
 
 async function main() {
+  process.stdout.on('error', (err) => {
+    if (err && err.code === 'EPIPE') process.exit(0);
+  });
   const rawArgs = process.argv.slice(2);
+  if (rawArgs[0] === '-v' || rawArgs[0] === '-V' || rawArgs[0] === '--version' || rawArgs[0] === 'version') {
+    const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    process.stdout.write(`${pkg.version}\n`);
+    return;
+  }
   if (rawArgs.length === 0 || rawArgs[0] === '-h' || rawArgs[0] === '--help' || rawArgs[0] === 'help') {
     process.stdout.write(HELP_TEXT);
     return;
@@ -435,16 +444,22 @@ async function main() {
 
   const cmd = rawArgs[0];
   const { pos, flags } = parseFlags(rawArgs.slice(1));
+  if (flags.version || pos.includes('-v') || pos.includes('-V')) {
+    const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    process.stdout.write(`${pkg.version}\n`);
+    return;
+  }
   if (flags.help || pos.includes('-h')) {
     process.stdout.write(HELP_TEXT);
     return;
   }
 
   const cliOwner = resolveCliOwner(flags);
+  const cliAdapter = flags.adapter ? String(flags.adapter).trim() : process.env.SWARM_REPO_ADAPTER || null;
 
   if (cmd === 'mcp') {
     const repo = path.resolve(flags.repo || pos[0] || process.cwd());
-    startMcpStdioServer(repo);
+    startMcpStdioServer(repo, { adapter: cliAdapter });
     return;
   }
 
@@ -458,7 +473,7 @@ async function main() {
       repo = path.resolve(pos[0] || flags.repo || process.cwd());
       files = pos.slice(1).map((f) => String(f));
     }
-    const eng = new RepoEngine(repo);
+    const eng = new RepoEngine(repo, { adapter: cliAdapter });
     const txId = resolveCliTxId(flags.tx, { fallback: `cli-${crypto.randomBytes(2).toString('hex')}` });
     const shards = parseCliShardsFlag(flags.shardsList);
     const res = await eng.txClaim(txId, {
@@ -474,23 +489,24 @@ async function main() {
 
   if (cmd === 'status') {
     const repo = path.resolve(pos[0] || flags.repo || process.cwd());
-    const eng = new RepoEngine(repo);
-    process.stdout.write(
-      JSON.stringify(
-        await eng.status({
-          eventLimit: flags.limit ? Number(flags.limit) : 25,
-          viewerOwner: cliOwner,
-        }),
-        null,
-        2
-      ) + '\n'
-    );
+    const eng = new RepoEngine(repo, { adapter: cliAdapter });
+    const st = await eng.status({
+      eventLimit: flags.limit ? Number(flags.limit) : 25,
+      viewerOwner: cliOwner,
+    });
+    if (cliOwner && Array.isArray(st.active_transactions)) {
+      const owned = st.active_transactions.filter((t) => t && t.owner === cliOwner);
+      st.owner_filter = cliOwner;
+      st.peer_transaction_count = st.active_transactions.length - owned.length;
+      st.active_transactions = owned;
+    }
+    process.stdout.write(JSON.stringify(st, null, 2) + '\n');
     return;
   }
 
   if (cmd === 'events') {
     const repo = path.resolve(pos[0] || flags.repo || process.cwd());
-    const eng = new RepoEngine(repo);
+    const eng = new RepoEngine(repo, { adapter: cliAdapter });
     const st = await eng.status({
       eventLimit: flags.limit ? Number(flags.limit) : 40,
       viewerOwner: cliOwner,
@@ -509,7 +525,7 @@ async function main() {
       repo = path.resolve(pos[0] || flags.repo || process.cwd());
       posTx = pos[1];
     }
-    const eng = new RepoEngine(repo);
+    const eng = new RepoEngine(repo, { adapter: cliAdapter });
     const txId = resolveCliTxId(posTx && !posTx.startsWith('-') ? posTx : flags.tx, { fallback: 'auto' });
     const toVersion =
       flags['to-version'] !== undefined && flags['to-version'] !== null && flags['to-version'] !== ''
@@ -542,7 +558,7 @@ async function main() {
     const firstIsJournal = Boolean(pos[0] && pos[0].startsWith('wal-') && !isExistingDirectory(pos[0]));
     const repo = path.resolve(firstIsJournal ? flags.repo || process.cwd() : pos[0] || flags.repo || process.cwd());
     const journalPos = firstIsJournal ? pos[0] : pos[1] && !pos[1].startsWith('-') ? pos[1] : null;
-    const eng = new RepoEngine(repo);
+    const eng = new RepoEngine(repo, { adapter: cliAdapter });
     const txId = flags.tx ? resolveCliTxId(flags.tx, { fallback: null }) : null;
     const toVersion =
       flags['to-version'] !== undefined && flags['to-version'] !== null && flags['to-version'] !== ''
@@ -574,7 +590,7 @@ async function main() {
 
   if (cmd === 'doctor') {
     const repo = path.resolve(pos[0] || flags.repo || process.cwd());
-    const eng = new RepoEngine(repo);
+    const eng = new RepoEngine(repo, { adapter: cliAdapter });
     const rep = await eng.doctor({
       smoke: Boolean(flags.smoke),
       timeoutMs: cliTimeoutMs,
@@ -605,6 +621,7 @@ async function main() {
       writeCursorMcp: flags.cursor ? true : null,
       writeVscodeMcp: flags.vscode ? true : null,
       portable: Boolean(flags.portable),
+      adapter: cliAdapter,
     });
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
     if (!flags.json && process.stdout.isTTY) {
@@ -658,7 +675,7 @@ async function main() {
       );
       process.exit(1);
     }
-    const eng = new RepoEngine(path.resolve(pos[0]));
+    const eng = new RepoEngine(path.resolve(pos[0]), { adapter: cliAdapter });
     const txId = resolveCliTxId(flags.tx, { fallback: 'wave1' });
     const expVer = flags['expected-version'] !== undefined ? Number(flags['expected-version']) : null;
     const shouldCheck = !flags['no-check'] && flags.check !== false && flags.check !== 'false';
@@ -730,15 +747,35 @@ async function main() {
     process.stderr.write(HELP_TEXT);
     process.exit(1);
   }
-  const eng = new RepoEngine(repoArg);
+  const eng = new RepoEngine(repoArg, { adapter: cliAdapter });
 
   if (cmd === 'index') {
-    process.stdout.write(JSON.stringify(await eng.index(), null, 2) + '\n');
+    const idx = await eng.index();
+    if (flags.summary) {
+      const fileKeys = idx && idx.files ? Object.keys(idx.files).sort() : [];
+      process.stdout.write(
+        JSON.stringify(
+          {
+            ok: idx?.ok !== false,
+            repo: eng.repo,
+            file_count: fileKeys.length,
+            files_sample: fileKeys.slice(0, 20),
+            elapsed_ms: idx?.elapsed_ms ?? null,
+          },
+          null,
+          2
+        ) + '\n'
+      );
+    } else {
+      process.stdout.write(JSON.stringify(idx, null, 2) + '\n');
+    }
   } else if (cmd === 'map' || cmd === 'repo-map') {
     process.stdout.write((await eng.compactRepoMap()) + '\n');
   } else if (cmd === 'ticket-slice') {
     if (!pos[1]) {
-      process.stderr.write('Usage: swarm-repo ticket-slice <repo> <ticket.md-or-inline-text> [--owner NAME]\n');
+      process.stderr.write(
+        'Usage: swarm-repo ticket-slice <repo> <ticket.md-or-inline-text> [--adapter python|ts-js-vite] [--owner NAME]\n'
+      );
       process.exit(1);
     }
     const ticketTxt = readTextOrFileArg(pos[1]);
@@ -747,7 +784,9 @@ async function main() {
   } else if (cmd === 'slice') {
     const targets = pos.slice(1);
     if (targets.length === 0) {
-      process.stderr.write('Usage: swarm-repo slice <repo> <target1> [target2 ...] [--tx ID] [--owner NAME]\n');
+      process.stderr.write(
+        'Usage: swarm-repo slice <repo> <target1> [target2 ...] [--tx ID] [--adapter python|ts-js-vite] [--owner NAME]\n'
+      );
       process.exit(1);
     }
     const txId = resolveCliTxId(flags.tx, { fallback: null });
@@ -759,7 +798,15 @@ async function main() {
       viewerOwner: cliOwner,
       excludeTxId: txId,
     });
-    process.stdout.write(res.text + '\n');
+    if (res && res.ok === false) {
+      process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+      process.exit(1);
+    }
+    if (flags.json) {
+      process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+    } else {
+      process.stdout.write(res.text + '\n');
+    }
   } else if (cmd === 'check') {
     const ov = readOverlayArg(pos[1]);
     const expVer = flags['expected-version'] !== undefined ? Number(flags['expected-version']) : null;
@@ -772,6 +819,31 @@ async function main() {
           allowSharedTx: Boolean(flags['shared-tx']),
         })
       : await eng.checkOverlay(ov);
+    if (res && Array.isArray(res.downstream_errors) && res.downstream_errors.length > 0) {
+      const baseErrs = await eng._getBaselineErrorSet();
+      const newDownstream = [];
+      let baselineFilteredCount = 0;
+      for (const e of res.downstream_errors) {
+        if (e?.file && !(e.file in (ov || {})) && baseErrs.has(`${e.file}::${e.msg}`)) {
+          baselineFilteredCount += 1;
+        } else {
+          newDownstream.push(e);
+        }
+      }
+      if (baselineFilteredCount > 0) {
+        res.baseline_filtered_count = baselineFilteredCount;
+        res.new_downstream_errors = newDownstream;
+        res.downstream_errors = newDownstream;
+        const overlayOk = !Array.isArray(res.overlay_errors) || res.overlay_errors.length === 0;
+        const tcOk = overlayOk && newDownstream.length === 0;
+        if ('typecheck_ok' in res) res.typecheck_ok = tcOk;
+        const hasConflicts = Array.isArray(res.cross_tx_conflicts) && res.cross_tx_conflicts.length > 0;
+        if (tcOk && !hasConflicts) {
+          res.ok = true;
+          res.error_code = null;
+        }
+      }
+    }
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
     process.exit(res.ok ? 0 : 1);
   } else if (cmd === 'impact') {

@@ -11,7 +11,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { detectProjectStack, extractViteConfigPaths } from './adapters.mjs';
+import { detectProjectStack, extractViteConfigPaths, normalizeAdapterOverride } from './adapters.mjs';
 import { SWARM_ERROR_CODES, isDeleteTombstone, normalizeAndValidateOverlay, withFileLock } from './contracts.mjs';
 import { resolveTsLib, rpcDaemon } from './daemon.mjs';
 import {
@@ -611,8 +611,8 @@ export function findEnclosingWorkspaceRoot(repoRoot, { maxLevelsUp = 4 } = {}) {
     if (fs.existsSync(rawStop)) stopDirs.add(realpathSafe(rawStop));
   }
 
-  const hasWorkspaceMarker = (dir) => {
-    for (const marker of ['.git', 'pnpm-workspace.yaml', 'turbo.json', 'nx.json', 'lerna.json', 'supabase']) {
+  const isRepoOrWorkspaceRoot = (dir) => {
+    for (const marker of ['.git', 'pnpm-workspace.yaml', 'turbo.json', 'nx.json', 'lerna.json']) {
       if (fs.existsSync(path.join(dir, marker))) return true;
     }
     const pkgP = path.join(dir, 'package.json');
@@ -625,18 +625,25 @@ export function findEnclosingWorkspaceRoot(repoRoot, { maxLevelsUp = 4 } = {}) {
     return false;
   };
 
-  let bestRoot = realRepo;
+  if (isRepoOrWorkspaceRoot(realRepo)) {
+    return realRepo;
+  }
+
+  let softFallback = null;
   let cur = path.dirname(realRepo);
   let prev = realRepo;
   for (let depth = 1; depth <= maxLevelsUp; depth++) {
     if (!cur || cur === prev || stopDirs.has(cur) || /^[A-Za-z]:\\?$/.test(cur)) break;
-    if (hasWorkspaceMarker(cur)) {
-      bestRoot = cur;
+    if (isRepoOrWorkspaceRoot(cur)) {
+      return cur;
+    }
+    if (!softFallback && fs.existsSync(path.join(cur, 'supabase'))) {
+      softFallback = cur;
     }
     prev = cur;
     cur = path.dirname(cur);
   }
-  return bestRoot;
+  return softFallback || realRepo;
 }
 
 function resolveSameDeviceStageParent(repoRoot, enclosingRoot = null) {
@@ -1774,8 +1781,18 @@ function isCleanWalHeadOnDisk(repoRoot, relFile) {
 }
 
 export class RepoEngine {
-  constructor(repoRoot) {
+  constructor(repoRoot, opts = {}) {
     this.repo = path.resolve(repoRoot);
+    const explicitAdapter = normalizeAdapterOverride(opts?.adapter);
+    this.adapter = explicitAdapter || normalizeAdapterOverride(loadRepoSwarmConfig(this.repo)?.adapter) || null;
+  }
+
+  _detectStack(targetDir = this.repo) {
+    return detectProjectStack(targetDir, this.adapter ? { adapter: this.adapter } : {});
+  }
+
+  _rpc(payload) {
+    return rpcDaemon(this.repo, this.adapter ? { ...payload, adapter: this.adapter } : payload);
   }
 
   static assembleShards(args) {
@@ -1783,11 +1800,11 @@ export class RepoEngine {
   }
 
   async index() {
-    return rpcDaemon(this.repo, { op: 'index' });
+    return this._rpc({ op: 'index' });
   }
 
   async checkOverlay(overlay = {}) {
-    return rpcDaemon(this.repo, { op: 'check_overlay', overlay });
+    return this._rpc({ op: 'check_overlay', overlay });
   }
 
   async txClaim(
@@ -1813,7 +1830,7 @@ export class RepoEngine {
     check = true,
     { expectedVersion = null, owner = null, ownerPid = null, intent = null, allowSharedTx = false, leaseTtlMs = null } = {}
   ) {
-    return rpcDaemon(this.repo, {
+    return this._rpc({
       op: 'tx_put',
       tx_id: txId,
       overlay,
@@ -1861,7 +1878,7 @@ export class RepoEngine {
       leaseTtlMs = null,
     } = {}
   ) {
-    return rpcDaemon(this.repo, {
+    return this._rpc({
       op: 'tx_shard',
       tx_id: txId,
       target,
@@ -1879,7 +1896,7 @@ export class RepoEngine {
   }
 
   async txCompose(txIds = null) {
-    return rpcDaemon(this.repo, { op: 'tx_compose', tx_ids: txIds });
+    return this._rpc({ op: 'tx_compose', tx_ids: txIds });
   }
 
   async txRollback(
@@ -1896,7 +1913,7 @@ export class RepoEngine {
       allowSharedTx = false,
     } = {}
   ) {
-    return rpcDaemon(this.repo, {
+    return this._rpc({
       op: 'tx_rollback',
       tx_id: txId,
       to_version: toVersion,
@@ -2199,7 +2216,7 @@ export class RepoEngine {
     let configOk = false;
     let configError = null;
     let synthesizedJs = false;
-    const stack = detectProjectStack(this.repo);
+    const stack = this._detectStack();
     const viteAliases = extractViteConfigPaths(this.repo).paths;
     const tsCfgPath = path.join(this.repo, 'tsconfig.json');
     const jsCfgPath = path.join(this.repo, 'jsconfig.json');
@@ -2294,7 +2311,7 @@ export class RepoEngine {
   }
 
   detectTestRunner(targetRoot = this.repo, { projects = null } = {}) {
-    if (detectProjectStack(this.repo).adapter === 'python') {
+    if (this._detectStack().adapter === 'python') {
       return detectPythonTestRunner(this.repo, targetRoot);
     }
 
@@ -2541,43 +2558,133 @@ export class RepoEngine {
       };
     }
 
-    const words = new Set(ticketText.match(/[A-Za-z_][A-Za-z0-9_]{3,}/g) || []);
+    const ticketStr = String(ticketText || '');
+    const ticketLower = ticketStr.toLowerCase();
+    const explicitFileMentions = new Set();
+    for (const fm of ticketStr.matchAll(/[A-Za-z0-9_./-]+\.(?:tsx?|jsx?|mts|cts|mjs|cjs|py|pyi)\b/gi)) {
+      const normMention = fm[0].replace(/^[./]+/, '').toLowerCase();
+      if (normMention) {
+        explicitFileMentions.add(normMention);
+        const mentionBase = path.posix.basename(normMention);
+        if (mentionBase) explicitFileMentions.add(mentionBase);
+      }
+    }
+
+    const GENERIC_BASENAMES = new Set([
+      'index.ts',
+      'index.tsx',
+      'index.js',
+      'index.jsx',
+      'index.mjs',
+      'page.tsx',
+      'page.jsx',
+      'page.ts',
+      'layout.tsx',
+      'layout.jsx',
+      'route.ts',
+      'route.js',
+      'loading.tsx',
+      'error.tsx',
+      'default.tsx',
+      'template.tsx',
+      'types.ts',
+      'utils.ts',
+      'helpers.ts',
+      'constants.ts',
+      'config.ts',
+      'service.ts',
+      'handlers.ts',
+      '__init__.py',
+      'conftest.py',
+      'main.py',
+      'app.py',
+      'models.py',
+      'utils.py',
+    ]);
+
+    const rawWords = ticketStr.match(/[A-Za-z_][A-Za-z0-9_]{3,}/g) || [];
+    const wordsExact = new Set(rawWords);
+    const wordsLower = new Set(rawWords.map((w) => w.toLowerCase()));
+    const compoundStems = new Set();
+    for (const cm of ticketStr.matchAll(/[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+/g)) {
+      const norm = cm[0].toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (norm.length >= 5) compoundStems.add(norm);
+    }
+    for (const cm of ticketStr.matchAll(/[A-Za-z]+(?:[A-Z][a-z0-9]+)+/g)) {
+      const norm = cm[0].toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (norm.length >= 5) compoundStems.add(norm);
+    }
+
+    const basenameCounts = new Map();
+    const stemCounts = new Map();
+    for (const rel of allSrcKeys) {
+      const bLower = path.posix.basename(rel).toLowerCase();
+      basenameCounts.set(bLower, (basenameCounts.get(bLower) || 0) + 1);
+      const sNorm = bLower.replace(/\.[a-z0-9]+$/i, '').replace(/[^a-z0-9]/g, '');
+      if (sNorm) stemCounts.set(sNorm, (stemCounts.get(sNorm) || 0) + 1);
+    }
+
     const scored = [];
     const rawScores = new Map();
 
     for (const [rel, info] of Object.entries(srcFiles)) {
       let score = 0;
-      if (ticketText.includes(rel)) {
-        score += 120;
-      } else {
-        const parts = rel.split('/');
-        const base = parts[parts.length - 1];
-        if (parts.length >= 2 && ticketText.includes(parts.slice(-2).join('/'))) {
-          score += 90;
-        } else if (
-          ticketText.includes(`\`${base}\``) &&
-          !['index.ts', 'index.js', 'index.mjs', 'service.ts', 'handlers.ts', '__init__.py'].includes(base)
-        ) {
-          score += 55;
-        }
+      let explicitHit = false;
+      const relLower = rel.toLowerCase();
+      const parts = rel.split('/');
+      const base = parts[parts.length - 1];
+      const baseLower = base.toLowerCase();
+      const rawStemLower = baseLower.replace(/\.[a-z0-9]+$/i, '');
+      const stemNorm = rawStemLower.replace(/[^a-z0-9]/g, '');
+      const isSpecificBasename = !GENERIC_BASENAMES.has(baseLower) && (basenameCounts.get(baseLower) || 0) <= 3;
+      const isSpecificStem = !GENERIC_BASENAMES.has(baseLower) && (stemCounts.get(stemNorm) || 0) <= 3;
+
+      if (ticketLower.includes(relLower)) {
+        score += 240;
+        explicitHit = true;
+      } else if (parts.length >= 2 && ticketLower.includes(parts.slice(-2).join('/').toLowerCase())) {
+        score += 190;
+        explicitHit = true;
+      } else if (explicitFileMentions.has(baseLower) && isSpecificBasename) {
+        score += 175;
+        explicitHit = true;
+      } else if (isSpecificStem && stemNorm.length >= 5 && compoundStems.has(stemNorm)) {
+        score += 115;
+      } else if (isSpecificStem && rawStemLower.length >= 5 && wordsLower.has(rawStemLower)) {
+        score += 70;
       }
+
       const dts = info.exports_dts || '';
+      const exportedSyms = [];
       if (rel.endsWith('.py')) {
         for (const sm of dts.matchAll(PY_EXPORT_SYM_RE)) {
           const sym = sm[1] || sm[2];
-          if (sym && sym.length >= 5 && words.has(sym)) score += 50;
+          if (sym) exportedSyms.push(sym);
         }
       } else {
         for (const sm of dts.matchAll(EXPORT_SYM_RE)) {
-          const sym = sm[1];
-          if (sym.length >= 5 && words.has(sym)) score += 50;
+          if (sm[1]) exportedSyms.push(sm[1]);
         }
       }
+
+      let symBoost = 0;
+      for (const sym of exportedSyms) {
+        const symNorm = sym.toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (sym.length >= 4 && wordsExact.has(sym)) {
+          symBoost += 55;
+        } else if (symNorm.length >= 5 && compoundStems.has(symNorm)) {
+          symBoost += 85;
+        } else if (sym.length >= 5 && wordsLower.has(sym.toLowerCase())) {
+          symBoost += 35;
+        }
+      }
+      score += Math.min(120, symBoost);
+
       if (score > 0) rawScores.set(rel, score);
-      if (score >= 45) scored.push([score, rel]);
+      if (explicitHit || score >= 45) scored.push([score, rel, explicitHit]);
     }
 
-    scored.sort((a, b) => b[0] - a[0] || a[1].localeCompare(b[1]));
+    scored.sort((a, b) => (b[2] ? 1 : 0) - (a[2] ? 1 : 0) || b[0] - a[0] || a[1].localeCompare(b[1]));
     let seeds = scored.slice(0, maxSeedFiles).map((x) => x[1]);
     if (seeds.length === 0) {
       seeds = allSrcKeys
@@ -2674,8 +2781,33 @@ export class RepoEngine {
   ) {
     const indexObj = idx || (await this.index());
     const files = indexObj.files || {};
-    const knownMap = { ...files, ...(stubs || {}) };
-    const targets = targetPaths.map((p) => toPosix(p).replace(/^\.\//, ''));
+    const safeStubs = stubs || {};
+    const knownMap = { ...files, ...safeStubs };
+    const rawTargets = (targetPaths || []).map((p) => toPosix(String(p || '')).replace(/^\.\//, ''));
+    const indexedNonShimKeys = Object.keys(files).filter((k) => !isAmbientShim(k));
+    const ambiguousMatches = {};
+    const targets = rawTargets.map((t) => {
+      if (!t || t in files || t in safeStubs || fs.existsSync(path.join(this.repo, t))) {
+        return t;
+      }
+      const exactSuffixMatches = indexedNonShimKeys.filter((k) => k === t || k.endsWith('/' + t));
+      if (exactSuffixMatches.length === 1) {
+        return exactSuffixMatches[0];
+      }
+      const ciSuffixMatches =
+        exactSuffixMatches.length > 1
+          ? exactSuffixMatches
+          : indexedNonShimKeys.filter(
+              (k) => k.toLowerCase() === t.toLowerCase() || k.toLowerCase().endsWith('/' + t.toLowerCase())
+            );
+      if (ciSuffixMatches.length === 1) {
+        return ciSuffixMatches[0];
+      }
+      if (ciSuffixMatches.length > 1) {
+        ambiguousMatches[t] = ciSuffixMatches.sort().slice(0, 10);
+      }
+      return t;
+    });
     const directDeps = new Set();
     const siblingTestHints = [];
 
@@ -2795,6 +2927,48 @@ export class RepoEngine {
     }
 
     const airTraffic = await this._getAirTrafficSafe({ viewerOwner, excludeTxId });
+    const stack = this._detectStack();
+    const unmatchedTargets = targets.filter((t) => !(t in files) && !(t in safeStubs));
+    const wrongAdapterTarget =
+      unmatchedTargets.find(
+        (t) =>
+          (stack.adapter === 'ts-js-vite' && /\.pyi?$/i.test(t)) ||
+          (stack.adapter === 'python' && /\.(?:tsx?|jsx?|mjs|cjs)$/i.test(t))
+      ) || null;
+    const hasAnyIndexedOrStubbedTarget = targets.some((t) => t in files || t in safeStubs);
+    const nothingSliced =
+      repoDtsBlocks.length === 0 &&
+      stubBlocks.length === 0 &&
+      siblingTestHints.length === 0 &&
+      !hasAnyIndexedOrStubbedTarget;
+
+    if (wrongAdapterTarget || (targets.length > 0 && nothingSliced)) {
+      return {
+        ok: false,
+        error_code: SWARM_ERROR_CODES.TARGET_NOT_INDEXED || 'SWARM_E_TARGET_NOT_INDEXED',
+        adapter: stack.adapter,
+        subprojects: stack.subprojects || [],
+        unmatched_targets: unmatchedTargets,
+        ...(Object.keys(ambiguousMatches).length > 0 ? { candidate_matches: ambiguousMatches } : {}),
+        error: wrongAdapterTarget
+          ? `Target '${wrongAdapterTarget}' is not indexed by active adapter '${stack.adapter}' (${Object.keys(files).length} indexed files).${
+              stack.adapter === 'ts-js-vite'
+                ? ' Pass --adapter python for Python targets.'
+                : stack.subprojects?.length
+                  ? ` Target JS/TS subproject '${stack.subprojects[0]}' or pass --adapter ts-js-vite.`
+                  : ' Pass --adapter ts-js-vite for JS/TS targets.'
+            }`
+          : `Target(s) ${unmatchedTargets.map((u) => `'${u}'`).join(', ')} matched 0 indexed files in '${stack.adapter}' graph (${Object.keys(files).length} indexed files).${
+              Object.keys(ambiguousMatches).length > 0 ? ` Ambiguous matches: ${JSON.stringify(ambiguousMatches)}.` : ''
+            }`,
+        text: '',
+        targets,
+        included_files: [],
+        chars: 0,
+        air_traffic: airTraffic,
+      };
+    }
+
     const allPy = targets.length > 0 && targets.every((t) => t.endsWith('.py'));
     const secCmt = allPy ? '#' : '//';
     const sections = [];
@@ -2833,6 +3007,7 @@ export class RepoEngine {
     }
     const text = sections.join('\n\n');
     return {
+      ok: true,
       text,
       targets,
       included_files: allRelevant,
@@ -2841,8 +3016,9 @@ export class RepoEngine {
     };
   }
 
-  static discoverTestFiles(rootDir) {
-    if (detectProjectStack(rootDir).adapter === 'python') {
+  static discoverTestFiles(rootDir, { adapter = null } = {}) {
+    const normAdapter = normalizeAdapterOverride(adapter);
+    if (detectProjectStack(rootDir, normAdapter ? { adapter: normAdapter } : {}).adapter === 'python') {
       return discoverPythonTestFiles(rootDir);
     }
     const out = [];
@@ -2905,7 +3081,7 @@ export class RepoEngine {
         .filter(([, v]) => isDeleteTombstone(v))
         .map(([k]) => k)
     );
-    const diskTests = RepoEngine.discoverTestFiles(this.repo).filter((t) => !deletedSet.has(t));
+    const diskTests = RepoEngine.discoverTestFiles(this.repo, { adapter: this.adapter }).filter((t) => !deletedSet.has(t));
     const diskTestSet = new Set(diskTests);
     const isTestExt = (r) => !r.endsWith('.d.ts') && (TEST_FILE_RE.test(r) || isPythonTestPath(r) || diskTestSet.has(r));
 
@@ -3315,7 +3491,7 @@ export class RepoEngine {
       }
     }
 
-    const stack = detectProjectStack(this.repo);
+    const stack = this._detectStack();
     const enclosingRoot = findEnclosingWorkspaceRoot(this.repo);
     const stageParent = resolveSameDeviceStageParent(this.repo, enclosingRoot);
     reapOrphanStagingDirs(stageParent);
@@ -3398,7 +3574,7 @@ export class RepoEngine {
         }
       }
 
-      const allStageTests = RepoEngine.discoverTestFiles(stageDir);
+      const allStageTests = RepoEngine.discoverTestFiles(stageDir, { adapter: this.adapter });
       let chosenTests = testFiles;
       if (!chosenTests) {
         if (selective && Object.keys(cleanOverlay).length > 0) {
@@ -4444,7 +4620,10 @@ export class RepoEngine {
             (f) => !f.endsWith('.d.ts') && (TEST_FILE_RE.test(f) || isPythonTestPath(f))
           );
           const allExpected = Array.from(
-            new Set([...RepoEngine.discoverTestFiles(this.repo).filter((f) => !deletedSet.has(f)), ...overlayTests])
+            new Set([
+              ...RepoEngine.discoverTestFiles(this.repo, { adapter: this.adapter }).filter((f) => !deletedSet.has(f)),
+              ...overlayTests,
+            ])
           ).sort();
           const remaining = allExpected.filter((f) => !alreadySet.has(f));
 
@@ -4563,6 +4742,7 @@ export class RepoEngine {
           ok: true,
           applied_files: walRes.applied_files,
           deleted_files: walRes.deleted_files,
+          journal_id: walRes.commit_receipt?.journal_id || null,
           commit_receipt: walRes.commit_receipt,
           ...(hasComposeTxs ? { composed_tx_ids: cleanComposeTxIds } : {}),
           ...(rebasedShards.length > 0 ? { rebased_shards: rebasedShards } : {}),
@@ -4677,7 +4857,7 @@ export class RepoEngine {
         : 'Upgrade to Node >= 20.10.0 (Node 22 LTS or 24 LTS recommended).',
     });
 
-    const stack = detectProjectStack(this.repo);
+    const stack = this._detectStack();
     let idx = null;
     let baseChk = null;
     let canRunSmoke = false;
@@ -4811,7 +4991,7 @@ export class RepoEngine {
 
     const runner = this.detectTestRunner(this.repo, { projects });
     const effectiveTimeoutMs = this.resolveTestTimeoutMs(runner.kind, timeoutMs);
-    const testFiles = RepoEngine.discoverTestFiles(this.repo);
+    const testFiles = RepoEngine.discoverTestFiles(this.repo, { adapter: this.adapter });
     const extraDetail =
       runner.extraArgs && runner.extraArgs.length > 0 ? ` [${runner.extraArgs.join(' ')}]` : '';
     checks.push({
@@ -4916,6 +5096,9 @@ export class RepoEngine {
       stack.adapter === 'python'
         ? ['node_runtime', 'python_runtime', 'project_stack']
         : ['node_runtime', 'typescript_compiler', 'project_stack', 'tsconfig'];
+    if (smoke && checks.some((c) => c.check === 'runner_smoke')) {
+      requiredChecks.push('runner_smoke');
+    }
     const hardOk = checks
       .filter((c) => requiredChecks.includes(c.check))
       .every((c) => c.ok);

@@ -26,6 +26,7 @@ export const SWARM_ERROR_CODES = Object.freeze({
   OUTPUT_PARSE: 'SWARM_E_OUTPUT_PARSE',
   UNDO_CONFLICT: 'SWARM_E_UNDO_CONFLICT',
   UNDO_NOT_FOUND: 'SWARM_E_UNDO_NOT_FOUND',
+  TARGET_NOT_INDEXED: 'SWARM_E_TARGET_NOT_INDEXED',
 });
 
 export class SwarmContractError extends Error {

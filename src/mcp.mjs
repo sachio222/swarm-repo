@@ -70,6 +70,10 @@ export const MCP_TOOLS = [
           type: 'string',
           description: 'Feature or refactor request text; mention known paths or exported symbol names when available.',
         },
+        adapter: {
+          type: 'string',
+          description: "Optional language adapter override ('python' or 'ts-js-vite') for mixed full-stack workspace roots.",
+        },
       },
       required: ['ticket'],
     },
@@ -135,6 +139,10 @@ export const MCP_TOOLS = [
           type: 'boolean',
           description: 'Include bounded 1-hop reverse callers when modifying an existing file (default true).',
         },
+        adapter: {
+          type: 'string',
+          description: "Optional language adapter override ('python' or 'ts-js-vite') for mixed full-stack workspace roots.",
+        },
       },
       required: ['targets'],
     },
@@ -171,6 +179,10 @@ export const MCP_TOOLS = [
         allow_shared_tx: {
           type: 'boolean',
           description: 'Set true only when multiple subagents intentionally share one parent tx_id (default false).',
+        },
+        adapter: {
+          type: 'string',
+          description: "Optional language adapter override ('python' or 'ts-js-vite') for mixed full-stack workspace roots.",
         },
       },
       required: ['overlay'],
@@ -236,6 +248,10 @@ export const MCP_TOOLS = [
         allow_shared_tx: {
           type: 'boolean',
           description: 'Set true when parallel subagent windows intentionally share one tx_id across connections (default false).',
+        },
+        adapter: {
+          type: 'string',
+          description: "Optional language adapter override ('python' or 'ts-js-vite') for mixed full-stack workspace roots.",
         },
       },
       required: ['target', 'shard_key', 'value'],
@@ -332,6 +348,10 @@ export const MCP_TOOLS = [
           type: 'boolean',
           description: 'Set true when promoting a shared parent tx_id populated across multiple subagent connections (default false).',
         },
+        adapter: {
+          type: 'string',
+          description: "Optional language adapter override ('python' or 'ts-js-vite') for mixed full-stack workspace roots.",
+        },
       },
     },
   },
@@ -369,6 +389,10 @@ export const MCP_TOOLS = [
       properties: {
         repo: { type: 'string' },
         overlay: { type: 'object', description: 'Map of relative file path -> refactored contract/stub.' },
+        adapter: {
+          type: 'string',
+          description: "Optional language adapter override ('python' or 'ts-js-vite') for mixed full-stack workspace roots.",
+        },
       },
       required: ['overlay'],
     },
@@ -410,6 +434,10 @@ export const MCP_TOOLS = [
         },
         projects: { type: 'array', items: { type: 'string' }, description: 'Optional Vitest project names override.' },
         timeout_ms: { type: 'integer', description: 'Optional smoke test timeout in milliseconds.' },
+        adapter: {
+          type: 'string',
+          description: "Optional language adapter override ('python' or 'ts-js-vite') for mixed full-stack workspace roots.",
+        },
       },
     },
   },
@@ -539,7 +567,12 @@ export const MCP_TOOLS = [
   },
 ];
 
-export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBACK_SESSION_CTX) {
+export async function handleMcpRequest(
+  defaultRepoRoot,
+  msg,
+  sessionCtx = FALLBACK_SESSION_CTX,
+  { defaultAdapter = null } = {}
+) {
   if (!msg || typeof msg !== 'object') return null;
   const ctx = sessionCtx || FALLBACK_SESSION_CTX;
   const { id, method, params } = msg;
@@ -554,7 +587,7 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
         result: {
           protocolVersion: params?.protocolVersion || PROTOCOL_VERSION,
           capabilities: { tools: {} },
-          serverInfo: { name: 'swarm-repo', version: '1.7.4' },
+          serverInfo: { name: 'swarm-repo', version: '1.7.5' },
         },
       };
     }
@@ -571,7 +604,11 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
       const tname = params?.name;
       const args = params?.arguments || {};
       const repoRoot = path.resolve(args.repo || defaultRepoRoot);
-      const eng = new RepoEngine(repoRoot);
+      const getEngine = (toolArgs) => {
+        const effAdapter = toolArgs?.adapter || defaultAdapter || null;
+        return new RepoEngine(repoRoot, effAdapter ? { adapter: effAdapter } : {});
+      };
+      const eng = getEngine(args);
 
       let out;
       if (tname === 'swarm_ticket_slice') {
@@ -872,7 +909,7 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
         jsonrpc: '2.0',
         id,
         result: {
-          isError: out && out.ok === false,
+          isError: Boolean(out && out.ok === false),
           content: [{ type: 'text', text: JSON.stringify(out, null, 2) }],
         },
       };
@@ -893,7 +930,7 @@ export async function handleMcpRequest(defaultRepoRoot, msg, sessionCtx = FALLBA
   }
 }
 
-export function startMcpStdioServer(defaultRepoRoot = process.cwd()) {
+export function startMcpStdioServer(defaultRepoRoot = process.cwd(), { adapter = null } = {}) {
   const sessionCtx = createMcpSessionContext();
   let rawBuf = Buffer.alloc(0);
   let useContentLength = false;
@@ -912,7 +949,7 @@ export function startMcpStdioServer(defaultRepoRoot = process.cwd()) {
   let processing = Promise.resolve();
   function enqueueMessage(msg) {
     processing = processing.then(async () => {
-      const resp = await handleMcpRequest(defaultRepoRoot, msg, sessionCtx);
+      const resp = await handleMcpRequest(defaultRepoRoot, msg, sessionCtx, { defaultAdapter: adapter });
       sendResponse(resp);
     });
   }

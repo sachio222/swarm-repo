@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { detectProjectStack } from './adapters.mjs';
+import { detectProjectStack, normalizeAdapterOverride } from './adapters.mjs';
 import { RepoEngine } from './engine.mjs';
 
 const CLI_BIN_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../bin/swarm-repo.mjs');
@@ -55,10 +55,10 @@ function mergeMcpConfigFile(filePath, mcpEntry, { serversKey = 'mcpServers', ent
 export function buildAgentSkillMarkdown() {
   return `---
 name: swarm-repo
-description: Zero-worktree parallel TypeScript, JavaScript/ESM, React (.tsx & .jsx), Vite, Next.js, and Python 3 nanobot execution, multi-window Air-Traffic Control Tower coordination, and lock-free N-workers-into-1-file keyed sharding (v1.7.4). Replaces git worktree branches and serial git merge queues for 4+ file changes, breaking shared contract refactors, 10-40 worker data/registry maps, and concurrent multi-agent windows using < 5 ms flight-plan claims, ~30 ms RAM contract locks, 93-95% smaller 1-hop AST slices, optional URL liveness checks, crash-atomic Write-Ahead Log (WAL) apply, and instant undo.
+description: Zero-worktree parallel TypeScript, JavaScript/ESM, React (.tsx & .jsx), Vite, Next.js, and Python 3 nanobot execution, multi-window Air-Traffic Control Tower coordination, and lock-free N-workers-into-1-file keyed sharding (v1.7.5). Replaces git worktree branches and serial git merge queues for 4+ file changes, breaking shared contract refactors, 10-40 worker data/registry maps, and concurrent multi-agent windows using < 5 ms flight-plan claims, ~30 ms RAM contract locks, 93-95% smaller 1-hop AST slices, optional URL liveness checks, crash-atomic Write-Ahead Log (WAL) apply, and instant undo.
 ---
 
-# Zero-Worktree Parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python Waves (\`swarm-repo\` v1.7.4)
+# Zero-Worktree Parallel TypeScript, JavaScript/ESM, Vite, Next.js & Python Waves (\`swarm-repo\` v1.7.5)
 
 Whenever a feature, breaking contract refactor, or research/registry fan-out touches **4 or more TypeScript, JavaScript/ESM, \`.tsx\`, \`.jsx\`, or Python \`.py\` files** (or when 10-40 parallel workers populate one shared file, or multiple coding agent windows share one checkout), use \`swarm-repo\` instead of creating \`git worktree\` branches. Isolated Git worktrees duplicate shared contract edits across branches and burn 60-80% of runtime resolving \`<<<<<<<\` merge conflicts; reserving flight plans and locking contracts or keyed shards in RAM first prevents collisions before any byte touches disk.
 
@@ -71,12 +71,12 @@ Whenever a feature, breaking contract refactor, or research/registry fan-out tou
 3. **Lock your flight plan in \`< 5 ms\` before writing code:** Call \`swarm_claim({ tx_id: "auto", intent: "<what you are building>", files: ["src/..."], shards: { "src/shared/map.mjs": ["GA"] } })\` (or \`npx swarm-repo claim . src/... --intent "..." --tx wave-a8f1\`) to lock your flight plan in \`< 5 ms\`. Overlapping whole-file or shard-key claims return \`SWARM_E_CLAIM_CONFLICT\` before model tokens are spent on colliding edits.
 4. **Owner leases, isolated resets, and disjoint-shard auto-rebase:** Owner leases (\`SWARM_E_TX_OWNER_MISMATCH\`) block accidental cross-window cart hijacking, \`swarm_tx_clear({})\` clears only your window's cart (preserving active sibling windows unless \`all: true\`), and \`apply\` serializes promotions while auto-rebasing disjoint \`swarm_tx_shard\` keys when two windows append to the same shared file one after another.
 
-## Supported Stacks (\`v1.7.4\`)
+## Supported Stacks (\`v1.7.5\`)
 
 - **TypeScript, Next.js & Vite (\`.ts\`, \`.tsx\`, \`.js\`, \`.jsx\`):** Full \`tsconfig.json\` (JSONC, \`extends\`, \`tsconfig.app.json\` project references, \`@/*\` paths), \`vite.config\` \`resolve.alias\`, and synthesized in-memory \`allowJs\` AST checking for zero-\`tsconfig\` Vite apps.
 - **Zero-Config Browser ES Module Folders (\`index.html\` + modular \`.js\`/\`.mjs\`):** Indexes and verifies native ES module websites with zero \`package.json\` or bundler config on disk.
 - **Python 3 (\`pyproject.toml\`, \`requirements.txt\`, or \`*.py\`):** Native Python stdlib \`ast\` \`.pyi\` 1-hop slicing, RAM syntax and cross-module import/symbol verification, and \`pytest\` or \`unittest\` copy-on-write staging (zero extra \`pip\` packages needed).
-- **Mixed \`Python + web/\` Full-Stack Contract-First Waves:** Lock the shared HTTP/JSON schema first, then run \`--tx\` waves on both the Python root/backend and the \`./web\` frontend (for Go or Rust backends, lock the JSON contract first and assign disjoint 1-file backend slices).
+- **Mixed \`Python + pnpm/web/\` Full-Stack Contract-First Waves:** Workspace roots combining Python sources with a root \`package.json\` / \`pnpm-workspace.yaml\` auto-detect as \`python\` while surfacing child JS/TS apps in \`subprojects\` (pass \`--adapter python|ts-js-vite\` or MCP \`adapter\` to override explicitly). Lock the shared HTTP/JSON schema first, then run \`--tx\` waves on both the Python backend and the JS/TS frontend.
 
 ## Preflight Check (0 tokens, < 200 ms) & Release Channels
 
@@ -122,10 +122,18 @@ npx swarm-repo map "Find official state wildlife agency regulations URL" --items
 
 export async function initRepository(
   repoRoot = process.cwd(),
-  { writeMcp = true, writeCursorMcp = null, writeVscodeMcp = null, binCommand = null, portable = false } = {}
+  {
+    writeMcp = true,
+    writeCursorMcp = null,
+    writeVscodeMcp = null,
+    binCommand = null,
+    portable = false,
+    adapter = null,
+  } = {}
 ) {
   const absRepo = path.resolve(repoRoot);
-  const stack = detectProjectStack(absRepo);
+  const explicitAdapter = normalizeAdapterOverride(adapter) || null;
+  const stack = detectProjectStack(absRepo, explicitAdapter ? { adapter: explicitAdapter } : {});
   if (!stack.supported) {
     if (Array.isArray(stack.subprojects) && stack.subprojects.length > 0) {
       throw new Error(
@@ -137,7 +145,21 @@ export async function initRepository(
     );
   }
 
-  const eng = new RepoEngine(absRepo);
+  if (explicitAdapter) {
+    const cfgPath = path.join(absRepo, '.swarm-repo.json');
+    let existingCfg = {};
+    if (fs.existsSync(cfgPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          existingCfg = parsed;
+        }
+      } catch {}
+    }
+    fs.writeFileSync(cfgPath, JSON.stringify({ ...existingCfg, adapter: explicitAdapter }, null, 2) + '\n', 'utf8');
+  }
+
+  const eng = new RepoEngine(absRepo, explicitAdapter ? { adapter: explicitAdapter } : {});
   const idx = await eng.index();
   const chk = await eng.checkOverlay({});
   const runner = eng.detectTestRunner(absRepo);
@@ -153,14 +175,15 @@ export async function initRepository(
   if (writeMcp) {
     // Avoid leaking machine-specific `/Users/...` or ephemeral `~/.npm/_npx/...` paths into team `.mcp.json` files!
     const isEphemeralNpxCache = CLI_BIN_PATH.includes(`${path.sep}_npx${path.sep}`);
+    const adapterArgs = explicitAdapter ? ['--adapter', explicitAdapter] : [];
     if (binCommand) {
-      mcpEntry = { command: binCommand, args: ['mcp'] };
+      mcpEntry = { command: binCommand, args: ['mcp', ...adapterArgs] };
     } else if (portable || isEphemeralNpxCache) {
-      mcpEntry = { command: 'npx', args: ['-y', 'swarm-repo', 'mcp'] };
+      mcpEntry = { command: 'npx', args: ['-y', 'swarm-repo', 'mcp', ...adapterArgs] };
     } else if (findBinaryOnPath('swarm-repo')) {
-      mcpEntry = { command: 'swarm-repo', args: ['mcp'] };
+      mcpEntry = { command: 'swarm-repo', args: ['mcp', ...adapterArgs] };
     } else {
-      mcpEntry = { command: process.execPath, args: [CLI_BIN_PATH, 'mcp'] };
+      mcpEntry = { command: process.execPath, args: [CLI_BIN_PATH, 'mcp', ...adapterArgs] };
     }
 
     mcpPath = path.join(absRepo, '.mcp.json');

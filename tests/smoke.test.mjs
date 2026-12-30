@@ -7,7 +7,7 @@ import path from 'node:path';
 import { RepoEngine, buildFailureFocusedSnippet, extractStructuredTestFailures, extractVitestScriptConfig, findEnclosingWorkspaceRoot } from '../src/engine.mjs';
 import { initRepository } from '../src/init.mjs';
 
-test('swarm-repo v1.7.4 cross-OS Air-Traffic Control Tower, RAM txRollback, surgical shard-replaying WAL undo, direct-overlay tx auto-open, leaf failure attribution, COW stage-build, sub-file keyed sharding, zero-config browser ES modules, Python 3 AST waves, WAL apply, and undo', async (t) => {
+test('swarm-repo v1.7.5 cross-OS Air-Traffic Control Tower, RAM txRollback, surgical shard-replaying WAL undo, direct-overlay tx auto-open, leaf failure attribution, COW stage-build, sub-file keyed sharding, zero-config browser ES modules, Python 3 AST waves, WAL apply, and undo', async (t) => {
   const parsed = extractVitestScriptConfig({
     scripts: { test: 'vitest run --project node --project browser' },
   });
@@ -193,4 +193,33 @@ test('swarm-repo v1.7.4 cross-OS Air-Traffic Control Tower, RAM txRollback, surg
   const urlsAfterUndo1 = fs.readFileSync(path.join(web, 'src/urls.ts'), 'utf8');
   assert.equal(urlsAfterUndo1.includes('ncwildlife.org'), false);
   assert.equal(urlsAfterUndo1.includes('tn.gov/twra'), true);
+
+  // 6. v1.7.5: --version, mixed Python+pnpm root, nested .git stop, ticket-slice bare filenames, and SWARM_E_TARGET_NOT_INDEXED
+  const cliPath = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../bin/swarm-repo.mjs');
+  const verCli = spawnSync(process.execPath, [cliPath, '--version'], { encoding: 'utf8' });
+  assert.equal(verCli.status, 0);
+  assert.equal(verCli.stdout.trim(), '1.7.5');
+
+  const mixedRoot = path.join(tmp, 'nexa-mixed');
+  fs.mkdirSync(path.join(mixedRoot, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(mixedRoot, 'lib'), { recursive: true });
+  fs.mkdirSync(path.join(mixedRoot, 'v2'), { recursive: true });
+  fs.writeFileSync(path.join(mixedRoot, 'pnpm-workspace.yaml'), 'packages:\n  - "v2"\n');
+  fs.writeFileSync(path.join(mixedRoot, 'package.json'), JSON.stringify({ name: 'nexa-mixed', private: true }, null, 2));
+  fs.writeFileSync(path.join(mixedRoot, 'requirements.txt'), 'pytest>=8.0.0\n');
+  fs.writeFileSync(path.join(mixedRoot, 'lib/cohorts.py'), 'def active_ids() -> list[str]:\n    return ["vip"]\n');
+  fs.writeFileSync(path.join(mixedRoot, 'v2/package.json'), JSON.stringify({ name: 'v2', private: true }, null, 2));
+  assert.equal(findEnclosingWorkspaceRoot(mixedRoot), fs.realpathSync(mixedRoot));
+  assert.equal(findEnclosingWorkspaceRoot(path.join(mixedRoot, 'v2')), fs.realpathSync(mixedRoot));
+  const mixedEng = new RepoEngine(mixedRoot);
+  const mixedDoc = await mixedEng.doctor();
+  assert.equal(mixedDoc.stack.adapter, 'python');
+
+  const bareSlice = await eng.sliceForTicket('Update add in math.ts and urls.ts');
+  assert.ok(bareSlice.selected_files.includes('src/math.ts'));
+  assert.ok(bareSlice.selected_files.includes('src/urls.ts'));
+
+  const unindexedSlice = await eng.sliceForTargets(['lib/nonexistent.py']);
+  assert.equal(unindexedSlice.ok, false);
+  assert.equal(unindexedSlice.error_code, 'SWARM_E_TARGET_NOT_INDEXED');
 });
